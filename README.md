@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: early.** Events are received, stored and delivered, but there is no release or
-> published image yet, and it has not run in production anywhere.
+> **Status: early.** Events are received, stored and delivered, and version 0.1 is released, but
+> it has not run in production anywhere.
 
 ```sh
 export INGEST_TOKEN=secret AUDIT_TOKEN=secret
@@ -21,13 +21,17 @@ curl -i http://localhost:8080/events \
 
 ## Run it in a container
 
+The image is published for x86_64 and aarch64 (such as a Raspberry Pi) to the GitHub container
+registry. Binaries for both are on the [releases page](https://github.com/marshalyard/pointsman/releases).
+
 ```sh
-docker build -t pointsman .
 docker run -p 8080:8080 --stop-timeout 30 \
   -v "$PWD/my-config.yaml:/etc/pointsman/config.yaml:ro" \
   -v pointsman-data:/var/lib/pointsman \
-  pointsman
+  ghcr.io/marshalyard/pointsman:0.1
 ```
+
+To build it yourself, run `docker build -t pointsman .` and use `pointsman` as the image name.
 
 - Keep `storage.path` at its default, `/var/lib/pointsman`, and mount a volume there, or events
   are lost with the container.

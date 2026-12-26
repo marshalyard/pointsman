@@ -1,6 +1,6 @@
 # pointsman design
 
-Status: **in progress**. Milestones 1 to 5 are built. Nothing has been released.
+Status: **in progress**. Milestones 1 to 5 are built. Version 0.1 is the first release.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
