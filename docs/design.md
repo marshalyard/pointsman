@@ -257,6 +257,15 @@ Over HTTP on the same machine, clients and server sharing four cores, `fsync`
 So the durable target needs a couple of hundred requests in flight on this machine. The release
 binary is 5.9 MB and uses under 8 MB of memory when idle, with delivery and TLS built in.
 
+**Open files.** Up to 4,096 connections are served at once, and fewer when the limit on open
+files leaves no room (Linux only; read from `/proc/self/limits`). It keeps 64 files for the log
+and the rest of the process, and for each destination its `concurrency` and 8 more, and gives the
+rest to connections. Running out of files would stop the log or a delivery, which stops the
+process, so further connections wait in the operating system's queue instead. A container often
+starts with a limit of 1,024; pointsman says at start when the limit has lowered the number. The
+destinations and their concurrency are counted at start, so after a reload that adds many, raise
+the limit.
+
 A burst of new connections can overflow the listen queue, which the operating system caps
 (`somaxconn`, 128 by default on macOS).
 

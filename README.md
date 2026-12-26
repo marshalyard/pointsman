@@ -41,6 +41,9 @@ newest.
   are lost with the container.
 - It runs as user 65532, which must be able to read the config file.
 - Pass the variables your config names with `-e`.
+- A container often starts with 1,024 as its limit on open files. pointsman then serves fewer
+  than its 4,096 connections at once and says so when it starts; to serve more, raise the limit
+  with `--ulimit nofile=65536`.
 - Stopping can take 25 seconds, so allow more than Docker's default of 10.
 - Reload with `docker kill -s HUP <container>`. For `watch_config`, mount the config's directory
   rather than the file, so that a replaced file is seen.
