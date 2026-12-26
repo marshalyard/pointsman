@@ -1,6 +1,7 @@
 [package]
 name = "pointsman"
-version = "0.1.0"
+# A placeholder: the version is the git tag, put here by the Dockerfile when it builds.
+version = "0.0.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"

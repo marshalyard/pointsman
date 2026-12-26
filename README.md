@@ -33,6 +33,10 @@ docker run -p 8080:8080 --stop-timeout 30 \
 
 To build it yourself, run `docker build -t pointsman .` and use `pointsman` as the image name.
 
+Every merge into `main` is released: the version comes from the pull request title
+([ADR 8](https://marshalyard.github.io/docs/adr/0008-tag-every-merge.html)), and `latest` is the
+newest.
+
 - Keep `storage.path` at its default, `/var/lib/pointsman`, and mount a volume there, or events
   are lost with the container.
 - It runs as user 65532, which must be able to read the config file.

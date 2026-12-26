@@ -6,7 +6,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 # Named in Cargo.toml, so Cargo wants them to be there.
 COPY benches benches
-RUN cargo build --release --locked && mkdir /data
+# The git tag is the version (ADR 8); Cargo.toml and Cargo.lock hold a placeholder.
+ARG VERSION=0.0.0
+RUN sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml \
+    && sed -i "/^name = \"pointsman\"\$/{n;s/.*/version = \"$VERSION\"/}" Cargo.lock \
+    && cargo build --release --locked && mkdir /data
 
 # No shell or package manager: only certificates, time zones and a user.
 FROM gcr.io/distroless/static-debian12:nonroot
