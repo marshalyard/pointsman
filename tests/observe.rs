@@ -44,7 +44,21 @@ fn config(dir: &TempDir, url: &str, storage: &str, destination: &str) -> PathBuf
 
 impl Pointsman {
     fn run(config: PathBuf) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pointsman"))
+        Self::start(Command::new(env!("CARGO_BIN_EXE_pointsman")), config)
+    }
+
+    /// With a lower limit on the files it may have open, as a container usually gives.
+    fn run_with_open_files(config: PathBuf, limit: u32) -> Self {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("ulimit -Sn {limit} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_pointsman"));
+        Self::start(command, config)
+    }
+
+    fn start(mut command: Command, config: PathBuf) -> Self {
+        let mut child = command
             .arg("run")
             .arg(&config)
             .stderr(Stdio::piped())
@@ -641,4 +655,63 @@ fn a_line_about_an_event_given_up_on_has_its_trace_id() {
             .any(|l| l.contains("is failing") && l.ends_with(&format!("trace_id={TRACE}"))),
         "{log}"
     );
+}
+
+/// Posts a 1 KiB event on a connection that stays open, and returns the status.
+fn post_keeping_open(stream: &mut TcpStream) -> Result<u16, std::io::Error> {
+    let body = "x".repeat(1024);
+    let request = format!(
+        "POST /events HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nce-specversion: 1.0\r\n\
+         ce-id: 1\r\nce-source: /s\r\nce-type: t\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte)?;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    Ok(head.split(' ').nth(1).unwrap().parse().unwrap())
+}
+
+#[test]
+fn running_out_of_open_files_does_not_stop_it() {
+    let receiver = Receiver::ok();
+    let dir = TempDir::new().unwrap();
+    // Small segments, so that the log must open new files while the connections are held.
+    let path = config(
+        &dir,
+        &receiver.url(),
+        ", max_disk: 256KiB",
+        ", concurrency: 4",
+    );
+    let pointsman = Pointsman::run_with_open_files(path, 256);
+    let mut busy = TcpStream::connect(&pointsman.address).unwrap();
+    busy.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(post_keeping_open(&mut busy).unwrap(), 202);
+    // As many idle connections as the limit has files for, which the server may not all accept.
+    let idle: Vec<TcpStream> = (0..240)
+        .map(|_| {
+            TcpStream::connect(&pointsman.address).unwrap_or_else(|problem| {
+                panic!("{problem}; it wrote:\n{}", pointsman.stderr.lock().unwrap())
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    for number in 0..150 {
+        let status = post_keeping_open(&mut busy).unwrap_or_else(|problem| {
+            panic!(
+                "event {number}: {problem}; it wrote:\n{}",
+                pointsman.stderr.lock().unwrap()
+            )
+        });
+        assert_eq!(status, 202, "event {number}");
+    }
+    drop(idle);
+    assert_eq!(pointsman.get("/healthz").0, 200);
+    let log = pointsman.stderr.lock().unwrap().clone();
+    assert!(!log.contains("fatal"), "{log}");
 }

@@ -32,8 +32,13 @@ use crate::trace::{Active, Context, Kind};
 
 /// Where events are posted.
 const PATH: &str = "/events";
-/// Further connections wait to be accepted.
+/// The most connections served at once. Further ones wait to be accepted.
 const MAX_CONNECTIONS: usize = 4096;
+/// Files held for things that are not connections: the log and what reads it, retry journals,
+/// dead letters, the lock, the standard streams and what the runtime keeps open.
+const OTHER_FILES: u64 = 64;
+/// Held for each destination besides the connections that deliver to it.
+const FILES_PER_DESTINATION: u64 = 8;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds the request line and headers.
 const MAX_HEAD: usize = 64 * 1024;
@@ -41,6 +46,7 @@ const MAX_HEAD: usize = 64 * 1024;
 pub struct Server {
     /// How long a client may take to send a body.
     pub body_timeout: Duration,
+    max_connections: usize,
     listener: TcpListener,
     state: State,
 }
@@ -53,12 +59,23 @@ struct State {
 
 impl Server {
     pub async fn bind(config: Arc<Live<Config>>, log: Arc<Log>) -> io::Result<Self> {
-        let listener = TcpListener::bind(config.get().server.listen).await?;
+        let current = config.get();
+        let listener = TcpListener::bind(current.server.listen).await?;
+        let max_connections = connection_limit(open_file_limit(), &current);
+        drop(current);
         Ok(Self {
             body_timeout: Duration::from_secs(30),
+            max_connections,
             listener,
             state: State { config, log },
         })
+    }
+
+    /// How many connections are served at once. Fewer than the most when the limit on open files
+    /// leaves no room for more: running out of files would stop the log or a delivery, which
+    /// stops the process.
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -73,7 +90,7 @@ impl Server {
     /// Accepts connections until `stop` completes, then returns once the requests already in
     /// progress have been answered.
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
-        let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let free = Arc::new(Semaphore::new(self.max_connections));
         let (stopping, stopped) = watch::channel(false);
         let mut stop = std::pin::pin!(stop);
         loop {
@@ -104,7 +121,7 @@ impl Server {
         // Closed first, so that new clients are refused rather than left waiting.
         drop(self.listener);
         let _ = stopping.send(true);
-        let all = u32::try_from(MAX_CONNECTIONS).expect("a small number");
+        let all = u32::try_from(self.max_connections).expect("a small number");
         let _ = free.acquire_many(all).await;
     }
 }
@@ -183,6 +200,36 @@ async fn respond(
         }
     }
     response
+}
+
+/// How many files this process may have open, if it is known and limited. Only read on Linux.
+pub fn open_file_limit() -> Option<u64> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    open_files_in(&limits)
+}
+
+/// The soft limit on open files in the text of `/proc/self/limits`; `None` if there is none.
+pub fn open_files_in(limits: &str) -> Option<u64> {
+    let line = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))?;
+    // "Max open files  <soft>  <hard>  files"
+    line.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// How many connections to serve with `open_files` available: what is left after the files the
+/// rest of the process needs, and at least a few so that it can answer at all.
+pub fn connection_limit(open_files: Option<u64>, config: &Config) -> usize {
+    let Some(open_files) = open_files else {
+        return MAX_CONNECTIONS;
+    };
+    let destinations = config.destinations.values();
+    let reserved = destinations
+        .map(|d| u64::from(d.concurrency) + FILES_PER_DESTINATION)
+        .sum::<u64>()
+        + OTHER_FILES;
+    let room = usize::try_from(open_files.saturating_sub(reserved)).unwrap_or(usize::MAX);
+    room.clamp(16, MAX_CONNECTIONS)
 }
 
 /// Not ready when there may be no room for the next event.

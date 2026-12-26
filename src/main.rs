@@ -119,6 +119,15 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         }
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
+        if let Some(limit) = pointsman::server::open_file_limit() {
+            if server.max_connections() < 4096 {
+                eprintln!(
+                    "warning: the limit on open files is {limit}, so at most {} connections are \
+                     served at once; raise it to serve more",
+                    server.max_connections()
+                );
+            }
+        }
         if let Some(tracing) = &config.get().tracing {
             eprintln!(
                 "tracing to {}, recording {}% of new traces",
