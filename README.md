@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 A small, config-driven [CloudEvents](https://cloudevents.io) router in a single binary: no
 Kubernetes, no sidecar.
 
-> **Status: early.** Events are received, stored and delivered, and version 0.1 is released, but
-> it has not run in production anywhere.
+> **Status: early.** Events are received, stored, delivered and traced, and releases are
+> published, but it has not run in production anywhere.
 
 ```sh
 export INGEST_TOKEN=secret AUDIT_TOKEN=secret

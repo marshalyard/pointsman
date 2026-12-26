@@ -1,6 +1,7 @@
 # pointsman design
 
-Status: **in progress**. Milestones 1 to 6 are built, and version 0.1 is the first release.
+Status: **in progress**. Milestones 1 to 6 are built and released. It has not run in
+production, and its throughput on `aarch64` is not measured.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -230,15 +231,18 @@ Rust, Tokio, hyper, rustls; a static binary with few dependencies. Inbound TLS i
 proxy.
 
 The container image holds the binary, built against musl, on a base with only certificates and a
-user. It runs without root, is about 9 MB on `x86_64` and uses about 3 MB of memory when idle.
-CI builds and tests it on `x86_64` and `aarch64`, and each release pulls the published image and
-tests it the same way, on both. Its throughput is not measured.
+user. It runs without root. The binary is 7.2 MB, the image 16 MB unpacked, and an idle container
+uses 2.3 MiB of memory (`x86_64`, version 0.2.2). CI builds and tests it on `x86_64` and
+`aarch64`, and each release pulls the published image and tests it the same way, on both. Its
+throughput is measured below, and is lower than a glibc build's at low concurrency.
 
 **Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.
 
+Measured on macOS first, then on Linux; the Linux figures follow the macOS ones.
+
 The log alone, without HTTP (`cargo bench --bench log`; 2015 iMac, internal PCIe SSD, macOS,
-where each sync is a full flush to the drive; Linux is not yet measured):
+where each sync is a full flush to the drive):
 
 | Concurrent writers | 1 | 32 | 256 | 1024 |
 |---|---|---|---|---|
@@ -256,6 +260,38 @@ Over HTTP on the same machine, clients and server sharing four cores, `fsync`
 
 So the durable target needs a couple of hundred requests in flight on this machine. The release
 binary is 5.9 MB and uses under 8 MB of memory when idle, with delivery and TLS built in.
+
+**On Linux** (ext4 on a client NVMe drive, an i7-8550U laptop with four cores, on battery with the
+`powersave` governor, version 0.2.2; the clients share the machine; median of three runs). `glibc`
+is a normal build, and `musl` is the build in the container image, run in its build image:
+
+| Log alone, `fsync` | 1 | 32 | 256 | 1024 |
+|---|---|---|---|---|
+| glibc, events/s | 203 | 5,854 | 33,871 | 58,933 |
+| musl, events/s | 194 | 5,182 | 16,268 | 31,362 |
+| glibc, p99 ms | 5 | 6 | 22 | 53 |
+| musl, p99 ms | 6 | 8 | 30 | 77 |
+
+| Over HTTP, `fsync`: clients | 1 | 64 | 256 | 1024 |
+|---|---|---|---|---|
+| glibc, events/s | 182 | 9,797 | 19,062 | 41,908 |
+| musl, events/s | 184 | 6,513 | 18,305 | 34,478 |
+| glibc, p99 ms | 6 | 16 | 28 | 76 |
+| musl, p99 ms | 6 | 23 | 37 | 117 |
+
+With `durability: interval` the log alone does 23,000 to 63,000 events/s on glibc and 24,000 to
+49,000 on musl. Run to run, the figures varied by up to 2 times at the same setting, so read them
+as orders of magnitude.
+
+**What it shows.** Both builds pass 10,000 durable events/s with 256 clients (musl's worst run was
+11,800, glibc's 12,700) and fall short with 64 or fewer, as on macOS: one writer is limited to
+about 200 events/s by the drive's flush time, so the target needs hundreds of requests in flight.
+musl is about a third slower at 64 clients and a fifth at 1,024, and about half as fast as glibc in
+the log alone at high concurrency, which points at its memory allocator. A different allocator would
+close the gap, and is not done: it would be a new dependency.
+
+**Not measured:** `aarch64`, including a Raspberry Pi, and power loss. A drive that does not honour
+a flush would make every figure here too high.
 
 **Open files.** Up to 4,096 connections are served at once, and fewer when the limit on open
 files leaves no room (Linux only; read from `/proc/self/limits`). It keeps 64 files for the log
