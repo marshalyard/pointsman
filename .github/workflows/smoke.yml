@@ -1,0 +1,49 @@
+name: Smoke test
+
+# Pulls a published image and runs the same test as CI on it, on x86_64 and aarch64. The release
+# runs it after publishing; it can also be run by hand for any version.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version of the image to test, such as 0.2.0.
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version of the image to test, such as 0.2.0.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Published image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, platform: amd64, runner: ubuntu-latest }
+          # Run on ARM itself, as for a Raspberry Pi.
+          - { arch: aarch64, platform: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pull the image
+        env:
+          VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $VERSION" >&2; exit 1; }
+          image=ghcr.io/marshalyard/pointsman:$VERSION
+          docker pull "$image"
+          # The image for this machine, not an emulated one.
+          [ "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$PLATFORM" ]
+          # What it says it is.
+          [ "$(docker run --rm "$image" --version)" = "pointsman $VERSION" ]
+          echo "IMAGE=$image" >>"$GITHUB_ENV"
+      - name: Run it against a receiver
+        run: ./tests/image.sh "$IMAGE"
