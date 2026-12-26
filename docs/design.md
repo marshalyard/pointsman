@@ -231,7 +231,8 @@ proxy.
 
 The container image holds the binary, built against musl, on a base with only certificates and a
 user. It runs without root, is about 9 MB on `x86_64` and uses about 3 MB of memory when idle.
-CI builds and tests it on `x86_64` and `aarch64`. Its throughput is not measured.
+CI builds and tests it on `x86_64` and `aarch64`, and each release pulls the published image and
+tests it the same way, on both. Its throughput is not measured.
 
 **Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.

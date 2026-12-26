@@ -131,3 +131,14 @@ jobs:
           } >notes.md
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$TAG" --notes-file notes.md
+
+  # The published image, pulled the way a user would, on both architectures. A failure here leaves
+  # the release in place; it says the image should not be trusted.
+  smoke:
+    name: Smoke test
+    needs: [tag, release]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/smoke.yml
+    with:
+      version: ${{ needs.tag.outputs.version }}
