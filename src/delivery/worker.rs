@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::task::{spawn_blocking, JoinError, JoinSet};
@@ -18,11 +18,15 @@ use crate::live::Live;
 use crate::log::{Log, Reader};
 use crate::metrics;
 use crate::record::Record;
+use crate::trace::{self, Context, Kind};
 
 /// How often the cursor is saved. Events finished since then are sent again after a crash.
 const TICK: Duration = Duration::from_millis(200);
 /// How many records for other destinations are passed over before letting other tasks run.
 const SKIP: usize = 256;
+/// The least time between two log lines about events given up on, so that an outage does not
+/// write a line for every event.
+const GAVE_UP_EVERY: Duration = Duration::from_secs(1);
 
 /// A destination's files.
 pub(super) struct Store {
@@ -79,6 +83,9 @@ pub(super) struct Worker {
     waiting: Arc<AtomicUsize>,
     in_flight: JoinSet<Attempt>,
     failing: bool,
+    /// When a line about an event given up on was last written, and how many were left out since.
+    gave_up: Option<Instant>,
+    left_out: u64,
     /// Set when the process is stopping.
     stopping: watch::Receiver<bool>,
 }
@@ -139,6 +146,8 @@ impl Worker {
             counted,
             in_flight: JoinSet::new(),
             failing: false,
+            gave_up: None,
+            left_out: 0,
         }
     }
 
@@ -255,10 +264,42 @@ impl Worker {
         number: u32,
         record: Vec<u8>,
     ) -> io::Result<()> {
-        let event = decode(&record)?;
+        let mut event = decode(&record)?;
+        // Each attempt is a span under the one that took the event in, and what is sent on is its
+        // context, so that a receiver that traces carries on from it.
+        let parent = event.trace.get("traceparent").map(String::as_str);
+        let parent = parent.and_then(Context::parse);
+        let mut span =
+            self.log
+                .tracer()
+                .start_span(format!("deliver {}", self.name), Kind::Client, parent);
+        if let Some(span) = &mut span {
+            if parent.is_none() {
+                event.trace.remove("tracestate");
+            }
+            event
+                .trace
+                .insert("traceparent".into(), span.context().header());
+            span.text("pointsman.destination", self.name.as_str());
+            span.number("pointsman.attempt", i64::from(number));
+        }
         let (client, destination) = (self.client.clone(), destination.clone());
         self.in_flight.spawn(async move {
             let outcome = send::send(&client, &destination, event).await;
+            if let Some(mut span) = span {
+                let (status, problem) = match &outcome {
+                    Outcome::Delivered(status) => (Some(*status), None),
+                    Outcome::Failed { reason, status, .. }
+                    | Outcome::Rejected { reason, status } => (*status, Some(reason.clone())),
+                };
+                if let Some(status) = status {
+                    span.number("http.response.status_code", i64::from(status));
+                }
+                if let Some(problem) = problem {
+                    span.fail(problem);
+                }
+                span.end();
+            }
             Attempt {
                 source,
                 number,
@@ -288,13 +329,13 @@ impl Worker {
                 settled.push(offset);
             }
             self.counted_attempt(match outcome {
-                Outcome::Delivered => "delivered",
+                Outcome::Delivered(_) => "delivered",
                 Outcome::Failed { .. } => "failed",
                 Outcome::Rejected { .. } => "rejected",
             });
             let store = self.store.as_mut().expect("not being written");
             let (reason, retry_after) = match outcome {
-                Outcome::Delivered => {
+                Outcome::Delivered(_) => {
                     if self.failing {
                         eprintln!("`{}` is accepting events again", self.name);
                         self.failing = false;
@@ -307,11 +348,16 @@ impl Worker {
                 Outcome::Failed {
                     reason,
                     retry_after,
+                    ..
                 } => (reason, Some(retry_after)),
-                Outcome::Rejected { reason } => (reason, None),
+                Outcome::Rejected { reason, .. } => (reason, None),
             };
             if !self.failing {
-                eprintln!("warning: delivery to `{}` is failing: {reason}", self.name);
+                let trace = trace_of(&record);
+                eprintln!(
+                    "warning: delivery to `{}` is failing: {reason}{trace}",
+                    self.name
+                );
                 self.failing = true;
             }
             match retry_after {
@@ -324,11 +370,31 @@ impl Worker {
                     }
                 }
                 _ => {
-                    if destination.on_failure == OnFailure::DeadLetter {
-                        store.dead.add(&decode(&record)?, number, &reason);
+                    let event = decode(&record)?;
+                    let outcome = if destination.on_failure == OnFailure::DeadLetter {
+                        store.dead.add(&event, number, &reason);
                         self.log.metrics().add(metrics::DEAD_LETTERED, &labels, 1);
+                        "dead-lettered"
                     } else {
                         self.log.metrics().add(metrics::DROPPED, &labels, 1);
+                        "dropped"
+                    };
+                    if self.gave_up.is_none_or(|at| at.elapsed() >= GAVE_UP_EVERY) {
+                        let id = event.attributes.get("id").map_or("", String::as_str);
+                        let left_out = std::mem::take(&mut self.left_out);
+                        let more = if left_out > 0 {
+                            format!(" ({left_out} more since the last line)")
+                        } else {
+                            String::new()
+                        };
+                        eprintln!(
+                            "warning: event `{id}` for `{}` {outcome} after {number} attempts: {reason}{more}{}",
+                            self.name,
+                            trace_text(&event)
+                        );
+                        self.gave_up = Some(Instant::now());
+                    } else {
+                        self.left_out += 1;
                     }
                     if let Source::Journal(id) = source {
                         store.journal.done(id);
@@ -389,6 +455,20 @@ impl Worker {
         self.saved = cursor;
         Ok(())
     }
+}
+
+/// ` trace_id=…` for a log line about an event, or nothing if it has no trace.
+fn trace_text(event: &Record) -> String {
+    let id = event
+        .trace
+        .get("traceparent")
+        .and_then(|v| trace::trace_id(v));
+    id.map_or_else(String::new, |id| format!(" trace_id={id}"))
+}
+
+/// The same, for an event as stored.
+fn trace_of(record: &[u8]) -> String {
+    decode(record).map_or_else(|_| String::new(), |event| trace_text(&event))
 }
 
 pub(super) fn decode(record: &[u8]) -> io::Result<Record> {

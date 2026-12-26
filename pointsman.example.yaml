@@ -14,6 +14,11 @@ defaults:                    # per destination, overridable
   retry: { max_attempts: 25, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
   # dead_letter_max_size: 100MiB  # per destination; the oldest letters are discarded
+# Off unless an endpoint is set. Spans go to an OpenTelemetry collector as OTLP over HTTP, as JSON.
+# tracing:
+#   endpoint: http://collector:4318/v1/traces
+#   sample: 0.1             # the share of new traces recorded; a caller's choice is kept
+#   headers: { Authorization: "Bearer ${OTEL_TOKEN}" }
 destinations:
   billing: { url: "http://billing:8000/events" }
   audit:

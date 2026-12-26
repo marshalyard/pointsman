@@ -5,7 +5,7 @@
 
 mod dead;
 pub mod journal;
-mod send;
+pub(crate) mod send;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,6 +223,7 @@ fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
             "storage.group_commit_wait",
             old.storage.group_commit_wait != new.storage.group_commit_wait,
         ),
+        ("tracing", old.tracing != new.tracing),
     ];
     changed
         .into_iter()

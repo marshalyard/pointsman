@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
 use crate::metrics::Metrics;
+use crate::trace::Tracer;
 
 pub use segment::Reader;
 
@@ -131,6 +132,8 @@ pub struct Log {
     cursors: Mutex<BTreeMap<String, u64>>,
     /// Kept here because everything that counts something already holds the log.
     metrics: Metrics,
+    /// Held here for the same reason; off unless set.
+    tracer: OnceLock<Tracer>,
     // Released last, after the writer has finished.
     _lock: File,
 }
@@ -179,6 +182,7 @@ impl Log {
             cursor_dir,
             cursors: Mutex::new(cursors),
             metrics: Metrics::default(),
+            tracer: OnceLock::new(),
             _lock: lock,
         })
     }
@@ -207,6 +211,16 @@ impl Log {
 
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    /// Off unless `set_tracer` has been called.
+    pub fn tracer(&self) -> &Tracer {
+        self.tracer.get_or_init(Tracer::off)
+    }
+
+    /// Turns tracing on. Does nothing if it has been read or set already.
+    pub fn set_tracer(&self, tracer: Tracer) {
+        let _ = self.tracer.set(tracer);
     }
 
     /// Bytes counted against the disk limit.

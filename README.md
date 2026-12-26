@@ -78,6 +78,22 @@ routes:
     to: [billing]
 ```
 
+## Tracing
+
+Off unless `tracing.endpoint` names an OpenTelemetry collector that takes OTLP over HTTP with JSON
+(port 4318 by default):
+
+```yaml
+tracing:
+  endpoint: http://collector:4318/v1/traces
+  sample: 0.1   # the share of new traces recorded; a caller's choice is kept
+```
+
+Each request and each delivery attempt is a span, and each attempt passes its own `traceparent` to
+the destination. It never slows ingest or delivery: if the collector is down or slow, spans are
+dropped and counted in `pointsman_spans_total`. Changing `tracing` needs a restart. Log lines about
+one event end with `trace_id=…`. The design is in [docs/design.md](docs/design.md#tracing).
+
 ## Later, only if asked for
 
 Message brokers as destinations, a PostgreSQL outbox as a source, and ordering by key. Until

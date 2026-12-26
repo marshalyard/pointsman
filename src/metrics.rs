@@ -14,8 +14,9 @@ pub const RETRIES_PENDING: &str = "pointsman_retries_pending";
 pub const UNREAD: &str = "pointsman_unread_records";
 pub const DISK_USED: &str = "pointsman_disk_used_bytes";
 pub const DISK_LIMIT: &str = "pointsman_disk_limit_bytes";
+pub const SPANS: &str = "pointsman_spans_total";
 
-const HELP: [(&str, &str, &str); 10] = [
+const HELP: [(&str, &str, &str); 11] = [
     (
         INGEST,
         "counter",
@@ -50,6 +51,11 @@ const HELP: [(&str, &str, &str); 10] = [
     ),
     (DISK_USED, "gauge", "Bytes counted against the disk limit."),
     (DISK_LIMIT, "gauge", "The disk limit in bytes."),
+    (
+        SPANS,
+        "counter",
+        "Spans of sampled traces, by whether they reached the collector or were dropped.",
+    ),
 ];
 
 /// A metric and its labels, such as `destination="a"`.

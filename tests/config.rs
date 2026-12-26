@@ -298,3 +298,62 @@ fn a_dead_letter_limit_must_hold_a_few_of_the_largest_events() {
         "{problems}"
     );
 }
+
+#[test]
+fn tracing_is_off_unless_an_endpoint_is_named() {
+    assert!(ok(MINIMAL).tracing.is_none());
+    let others = format!("{MINIMAL}tracing: {{ sample: 1 }}\n");
+    assert!(ok(&others).tracing.is_none());
+}
+
+#[test]
+fn tracing_samples_a_tenth_unless_told_otherwise() {
+    let config = ok(&format!(
+        "{MINIMAL}tracing:\n  endpoint: http://collector:4318/v1/traces\n"
+    ));
+    let tracing = config.tracing.unwrap();
+    assert_eq!(
+        tracing.endpoint.to_string(),
+        "http://collector:4318/v1/traces"
+    );
+    assert_eq!(tracing.sample, 0.1);
+    assert!(tracing.headers.is_empty());
+}
+
+#[test]
+fn tracing_headers_may_come_from_the_environment() {
+    let config = ok(&format!(
+        "{MINIMAL}tracing:\n  endpoint: https://c/v1/traces\n  sample: 1\n  headers: {{ Authorization: 'Bearer ${{TOKEN}}' }}\n"
+    ));
+    let tracing = config.tracing.unwrap();
+    assert_eq!(tracing.sample, 1.0);
+    assert_eq!(tracing.headers["Authorization"], "Bearer s3cret");
+}
+
+#[test]
+fn tracing_settings_are_validated() {
+    for (tracing, problem) in [
+        ("{ endpoint: 'http://c/', sample: 1.5 }", "tracing.sample"),
+        ("{ endpoint: 'http://c/', sample: -0.1 }", "tracing.sample"),
+        ("{ endpoint: 'collector:4318' }", "tracing.endpoint"),
+        ("{ endpoint: 'ftp://c/' }", "tracing.endpoint"),
+        ("{ endpoint: 'http://user:pass@c/' }", "tracing.endpoint"),
+        (
+            "{ endpoint: 'http://c/', headers: { 'bad name': x } }",
+            "tracing.headers.bad name",
+        ),
+        (
+            "{ endpoint: 'http://c/', headers: { host: x } }",
+            "tracing.headers.host",
+        ),
+        ("{ endpoint: 'http://c/', surprise: 1 }", "surprise"),
+    ] {
+        let text = errors(&format!("{MINIMAL}tracing: {tracing}\n"));
+        assert!(text.contains(problem), "{tracing}: {text}");
+    }
+    // Not repeated: it may hold a secret.
+    let text = errors(&format!(
+        "{MINIMAL}tracing: {{ endpoint: 'http://user:hunter2@c/' }}\n"
+    ));
+    assert!(!text.contains("hunter2"), "{text}");
+}

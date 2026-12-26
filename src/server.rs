@@ -1,5 +1,6 @@
 //! The HTTP server that accepts events.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
@@ -27,6 +28,7 @@ use crate::log::{AppendError, Log};
 use crate::metrics;
 use crate::record::Record;
 use crate::route;
+use crate::trace::{Active, Context, Kind};
 
 /// Where events are posted.
 const PATH: &str = "/events";
@@ -156,10 +158,29 @@ async fn respond(
     }
     let posting = path == PATH;
     let log = state.log.clone();
-    let response = handle(state, body_timeout, request).await;
+    // A request that fails still gets its span.
+    let mut span = None;
     if posting {
-        let status = format!("status=\"{}\"", response.status().as_u16());
+        let incoming = request.headers().get("traceparent");
+        let incoming = incoming
+            .and_then(|v| v.to_str().ok())
+            .and_then(Context::parse);
+        span = log
+            .tracer()
+            .start_span("POST /events", Kind::Server, incoming);
+    }
+    let response = handle(state, body_timeout, request, &mut span).await;
+    if posting {
+        let code = response.status().as_u16();
+        let status = format!("status=\"{code}\"");
         log.metrics().add(metrics::INGEST, &status, 1);
+        if let Some(mut span) = span {
+            span.number("http.response.status_code", i64::from(code));
+            if response.status() != StatusCode::ACCEPTED {
+                span.fail(format!("answered {code}"));
+            }
+            span.end();
+        }
     }
     response
 }
@@ -184,6 +205,10 @@ fn gauges(state: &State) -> Vec<(&'static str, String, u64)> {
         let unread = next.saturating_sub(log.cursor(name).unwrap_or(0));
         gauges.push((metrics::UNREAD, metrics::destination(name), unread));
     }
+    if let Some((exported, dropped)) = log.tracer().counts() {
+        gauges.push((metrics::SPANS, "result=\"exported\"".into(), exported));
+        gauges.push((metrics::SPANS, "result=\"dropped\"".into(), dropped));
+    }
     gauges
 }
 
@@ -191,6 +216,7 @@ async fn handle(
     state: State,
     body_timeout: Duration,
     request: Request<Incoming>,
+    span: &mut Option<Active>,
 ) -> Response<Full<Bytes>> {
     if request.uri().path() != PATH {
         return answer(StatusCode::NOT_FOUND, "post events to /events");
@@ -231,17 +257,36 @@ async fn handle(
         }
     };
 
-    let trace = ["traceparent", "tracestate"]
+    let mut trace: BTreeMap<String, String> = ["traceparent", "tracestate"]
         .into_iter()
         .filter_map(|name| {
             let value = head.headers.get(name)?.to_str().ok()?;
             Some((name.to_string(), value.to_string()))
         })
         .collect();
+    if let Some(span) = span.as_ref() {
+        // The event is stored as a child of this request's span, so that its deliveries are
+        // too. A `tracestate` means nothing without a valid parent to go with it.
+        let valid = trace.get("traceparent").and_then(|v| Context::parse(v));
+        if valid.is_none() {
+            trace.remove("tracestate");
+        }
+        trace.insert("traceparent".into(), span.context().header());
+    }
     let event = match binding::parse(&head.headers, body) {
         Ok(event) => event,
         Err(problem) => return answer(StatusCode::BAD_REQUEST, &problem),
     };
+    if let Some(span) = span.as_mut() {
+        for (key, name) in [
+            ("cloudevents.event.id", "id"),
+            ("cloudevents.event.type", "type"),
+        ] {
+            if let Some(value) = event.attributes.all().get(name) {
+                span.text(key, value.as_str());
+            }
+        }
+    }
     // Routed by the config of this moment, which stays current until the record is queued: a
     // reload that has replaced it can then count on no more records following the old routes.
     let queued = state.config.with(|config| {
