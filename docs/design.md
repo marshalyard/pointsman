@@ -1,6 +1,7 @@
 # pointsman design
 
-Status: **in progress**. Milestones 1 to 5 are built. Version 0.1 is the first release.
+Status: **in progress**. Milestones 1 to 5 are built, and version 0.1 is the first release.
+Milestone 6, tracing, is designed here and not built.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -159,8 +160,70 @@ once it has read the same for a second.
 - On `SIGTERM` or `SIGINT` it stops accepting, finishes requests and deliveries in progress,
   saves cursors and exits. After 25 seconds, or a second signal, it exits anyway, and what was
   unfinished is sent again on the next start.
-- The `traceparent` and `tracestate` headers of a request are stored and sent with the event.
-  pointsman creates no spans of its own.
+- The `traceparent` and `tracestate` headers of a request are stored and sent with the event. With
+  [tracing](#tracing) turned on, pointsman also records spans.
+
+## Usage
+
+What each tenant used ([observability](https://marshalyard.github.io/docs/architecture/observability.html))
+is already counted, for pointsman as a whole and per destination, in `/metrics`: events received
+(`pointsman_ingest_requests_total` with `status="202"`), delivered
+(`pointsman_deliveries_total` with `result="delivered"`) and dead-lettered
+(`pointsman_dead_lettered_total`). They are not labelled by tenant: how a tenant is named, and how
+usage is collected and kept, is for the control plane's design, which decides whether it reads
+these counters or receives events.
+
+## Tracing
+
+Off unless `tracing.endpoint` is set, and then pointsman sends spans to an OpenTelemetry
+collector, so that one event can be followed from the request that sent it to the receivers it
+reached.
+
+```yaml
+tracing:
+  endpoint: http://collector:4318/v1/traces   # unset: off
+  sample: 0.1                                  # the share of new traces to record
+  headers: { Authorization: "Bearer ${OTEL_TOKEN}" }
+```
+
+**Context.** A valid `traceparent` on a request continues its trace and its sampling choice. With
+none, or an invalid one, pointsman starts a trace and records it with probability `sample`. While
+tracing is on, the event is stored with a `traceparent` naming its own ingest span, in the same
+trace, so that deliveries are its children even after a restart. With tracing off nothing
+changes: the headers are stored and sent as they came.
+
+**Spans**, recorded only for sampled traces:
+
+| Span | Kind | Covers | Attributes |
+|---|---|---|---|
+| `POST /events` | server | the request, until the answer, including the `fsync` | `http.response.status_code`, `cloudevents.event.id`, `cloudevents.event.type` |
+| `deliver <destination>` | client | one attempt | `pointsman.destination`, `pointsman.attempt`, `http.response.status_code` when there was an answer |
+
+A request that is refused, or has no matching route, still gets its span, with an error status.
+A failed attempt has an error status with the reason. Every attempt is its own span, so retries
+appear as siblings under the ingest span.
+
+**Passing it on.** Each attempt sends a `traceparent` naming its own span, with the stored
+`tracestate`, so that a receiver that traces continues the trace. A request that was not sampled
+is passed on with the sampled flag clear. In structured mode, the `traceparent` attribute inside
+the JSON is sent unchanged; the header is the one that continues the trace.
+
+**Sending.** Spans are queued in memory, up to 2,048, and sent as OTLP over HTTP with JSON
+(`application/json`) in batches of up to 512, or every 5 seconds. Neither queueing nor a slow or
+broken collector delays ingest or delivery: a full queue, or a batch that could not be sent,
+drops its spans. Both are counted in `pointsman_spans_total` with `result="exported"` or
+`"dropped"`, and a failing collector is logged once until it recovers. On shutdown it tries to
+send what is queued, within the 25 seconds.
+
+**Logs.** A line about one event, such as it being dead-lettered or dropped, ends with
+`trace_id=<32 hex digits>` when the event has a trace, sampled or not.
+
+**Reload.** `tracing` needs a restart, as `server.listen` does.
+
+**Left out.** Metrics and logs over OpenTelemetry, gRPC and protobuf, baggage, and adding to
+`tracestate`. JSON over HTTP needs no new dependency, which keeps the binary small. Ids come from
+the operating system's randomness through the standard library, as the segment salt does, and
+are not meant to be unguessable.
 
 ## Implementation
 
@@ -207,6 +270,7 @@ disk errors. Killing a process does not test power loss.
 3. HTTP ingest
 4. Delivery, retries, dead-letter
 5. Reload, metrics, shutdown, dead-letter size limit, Docker image
+6. Tracing, and the usage counters named above
 
 Later, if asked for: dead-letter replay, brokers, a PostgreSQL outbox source,
 ordering.
