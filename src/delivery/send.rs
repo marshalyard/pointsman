@@ -19,7 +19,7 @@ use crate::binding::Mode;
 use crate::config::{Destination, Retry};
 use crate::record::Record;
 
-pub(super) type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(crate) type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// What the HTTP binding says to encode in a header value: anything outside printable ASCII,
 /// besides space, `"` and `%`.
@@ -30,21 +30,21 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_RESPONSE: usize = 64 * 1024;
 
 pub(super) enum Outcome {
-    Delivered,
-    /// May succeed later.
+    /// With the status answered.
+    Delivered(u16),
+    /// May succeed later. `status` is absent when there was no answer.
     Failed {
         reason: String,
         retry_after: Option<Duration>,
+        status: Option<u16>,
     },
     /// Will not succeed however often it is tried.
-    Rejected {
-        reason: String,
-    },
+    Rejected { reason: String, status: Option<u16> },
 }
 
 /// The client, and whether it has any certificates to trust. `needs_tls` makes having none an
 /// error.
-pub(super) fn client(needs_tls: bool) -> io::Result<(HttpClient, bool)> {
+pub(crate) fn client(needs_tls: bool) -> io::Result<(HttpClient, bool)> {
     // The system's certificates, so that an internal authority is trusted.
     let found = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
@@ -119,11 +119,17 @@ fn request(destination: &Destination, record: Record) -> Result<Request<Full<Byt
 pub(super) async fn send(client: &HttpClient, to: &Destination, record: Record) -> Outcome {
     let request = match request(to, record) {
         Ok(request) => request,
-        Err(reason) => return Outcome::Rejected { reason },
+        Err(reason) => {
+            return Outcome::Rejected {
+                reason,
+                status: None,
+            }
+        }
     };
     let failed = |reason| Outcome::Failed {
         reason,
         retry_after: None,
+        status: None,
     };
     let response = match tokio::time::timeout(to.timeout, client.request(request)).await {
         Err(_) => return failed("timed out".into()),
@@ -140,8 +146,9 @@ pub(super) async fn send(client: &HttpClient, to: &Destination, record: Record) 
     let _ = tokio::time::timeout(to.timeout, body).await;
 
     let reason = format!("status {}", status.as_u16());
+    let answered = Some(status.as_u16());
     if status.is_success() {
-        Outcome::Delivered
+        Outcome::Delivered(status.as_u16())
     } else if status.is_server_error()
         || status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
@@ -149,14 +156,18 @@ pub(super) async fn send(client: &HttpClient, to: &Destination, record: Record) 
         Outcome::Failed {
             reason,
             retry_after,
+            status: answered,
         }
     } else {
-        Outcome::Rejected { reason }
+        Outcome::Rejected {
+            reason,
+            status: answered,
+        }
     }
 }
 
 /// An error with its causes, which say what actually went wrong.
-fn describe(problem: &dyn std::error::Error) -> String {
+pub(crate) fn describe(problem: &dyn std::error::Error) -> String {
     let mut text = problem.to_string();
     let mut cause = problem.source();
     while let Some(next) = cause {

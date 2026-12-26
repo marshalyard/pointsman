@@ -2,11 +2,13 @@
 
 mod common;
 use common::*;
+use pointsman::trace::Context;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -15,6 +17,8 @@ struct Pointsman {
     child: Child,
     address: String,
     config: PathBuf,
+    /// What it has written to stderr after saying where it listens.
+    stderr: Arc<Mutex<String>>,
 }
 
 impl Drop for Pointsman {
@@ -50,12 +54,21 @@ impl Pointsman {
         let mut first = String::new();
         stderr.read_line(&mut first).unwrap();
         // Read on, so that the process never blocks on a full pipe.
-        std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+        let written = Arc::new(Mutex::new(String::new()));
+        let keep = written.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while stderr.read_line(&mut line).is_ok_and(|read| read > 0) {
+                keep.lock().unwrap().push_str(&line);
+                line.clear();
+            }
+        });
         let address = first.trim().strip_prefix("listening on ").unwrap();
         Self {
             address: address.to_string(),
             child,
             config,
+            stderr: written,
         }
     }
 
@@ -309,4 +322,323 @@ fn a_second_signal_stops_at_once() {
     );
     pointsman.signal("-INT");
     pointsman.exit();
+}
+
+// Tracing: the spans a collector receives, and the context a receiver is given.
+
+const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const PARENT: &str = "00f067aa0ba902b7";
+
+/// A config with tracing to `collector` added.
+fn traced(dir: &TempDir, url: &str, collector: &str, sample: &str, destination: &str) -> PathBuf {
+    let path = config(dir, url, "", destination);
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml += &format!("tracing: {{ endpoint: '{collector}', sample: {sample} }}\n");
+    std::fs::write(&path, yaml).unwrap();
+    path
+}
+
+/// Stops the process, which sends what is queued, and returns every span the collector got.
+fn spans_after_stopping(mut pointsman: Pointsman, collector: &Receiver) -> Vec<serde_json::Value> {
+    pointsman.signal("-TERM");
+    pointsman.exit();
+    collector
+        .requests()
+        .iter()
+        .flat_map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(request.headers["content-type"], "application/json");
+            let scopes = body["resourceSpans"][0]["scopeSpans"]
+                .as_array()
+                .unwrap()
+                .clone();
+            scopes
+                .into_iter()
+                .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        })
+        .collect()
+}
+
+fn attribute<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let all = span["attributes"].as_array().unwrap();
+    all.iter().find(|a| a["key"] == key).map(|a| &a["value"])
+}
+
+#[test]
+fn a_request_and_its_delivery_are_spans_of_the_trace_it_arrived_with() {
+    let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+    let dir = TempDir::new().unwrap();
+    let path = traced(&dir, &receiver.url(), &collector.url(), "0", "");
+    let pointsman = Pointsman::run(path);
+    let parent = format!("00-{TRACE}-{PARENT}-01");
+    pointsman.post(
+        "t",
+        &format!("traceparent: {parent}\r\ntracestate: a=1\r\n"),
+    );
+    eventually("delivered", || receiver.requests().len() == 1);
+    let delivered = receiver.requests()[0].headers.clone();
+
+    let spans = spans_after_stopping(pointsman, &collector);
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let server = spans.iter().find(|s| s["name"] == "POST /events").unwrap();
+    let client = spans.iter().find(|s| s["name"] == "deliver a").unwrap();
+    assert_eq!(
+        (server["kind"].as_u64(), client["kind"].as_u64()),
+        (Some(2), Some(3))
+    );
+    assert!(spans.iter().all(|s| s["traceId"] == TRACE));
+    assert_eq!(server["parentSpanId"], PARENT);
+    assert_eq!(client["parentSpanId"], server["spanId"]);
+    assert_eq!(
+        attribute(server, "http.response.status_code").unwrap()["intValue"],
+        "202"
+    );
+    assert_eq!(
+        attribute(server, "cloudevents.event.id").unwrap()["stringValue"],
+        "1"
+    );
+    assert_eq!(
+        attribute(server, "cloudevents.event.type").unwrap()["stringValue"],
+        "t"
+    );
+    assert_eq!(
+        attribute(client, "pointsman.destination").unwrap()["stringValue"],
+        "a"
+    );
+    assert_eq!(
+        attribute(client, "pointsman.attempt").unwrap()["intValue"],
+        "1"
+    );
+    assert_eq!(
+        attribute(client, "http.response.status_code").unwrap()["intValue"],
+        "200"
+    );
+    assert!(server.get("status").is_none() && client.get("status").is_none());
+    let (start, end) = (&client["startTimeUnixNano"], &client["endTimeUnixNano"]);
+    assert!(
+        end.as_str().unwrap().parse::<u64>().unwrap() >= start.as_str().unwrap().parse().unwrap()
+    );
+
+    // The receiver is given the attempt's own context, and the tracestate that came with it.
+    let id = client["spanId"].as_str().unwrap();
+    assert_eq!(delivered["traceparent"], format!("00-{TRACE}-{id}-01"));
+    assert_eq!(delivered["tracestate"], "a=1");
+}
+
+#[test]
+fn a_trace_that_was_not_sampled_is_passed_on_but_records_nothing() {
+    let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+    let dir = TempDir::new().unwrap();
+    // Sampling everything that starts here does not override the caller's choice.
+    let path = traced(&dir, &receiver.url(), &collector.url(), "1", "");
+    let pointsman = Pointsman::run(path);
+    pointsman.post("t", &format!("traceparent: 00-{TRACE}-{PARENT}-00\r\n"));
+    eventually("delivered", || receiver.requests().len() == 1);
+    let sent = receiver.requests()[0].headers["traceparent"].clone();
+
+    assert!(spans_after_stopping(pointsman, &collector).is_empty());
+    assert!(collector.requests().is_empty());
+    assert!(
+        sent.starts_with(&format!("00-{TRACE}-")) && sent.ends_with("-00"),
+        "{sent}"
+    );
+    assert!(!sent.contains(PARENT));
+}
+
+#[test]
+fn a_request_with_no_trace_starts_one_at_the_sample_rate() {
+    for (sample, recorded) in [("1", true), ("0", false)] {
+        let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+        let dir = TempDir::new().unwrap();
+        let path = traced(&dir, &receiver.url(), &collector.url(), sample, "");
+        let pointsman = Pointsman::run(path);
+        // A header that is not a valid `traceparent` is the same as none, and so is its state.
+        pointsman.post("t", "traceparent: nonsense\r\ntracestate: a=1\r\n");
+        eventually("delivered", || receiver.requests().len() == 1);
+        let headers = receiver.requests()[0].headers.clone();
+
+        let spans = spans_after_stopping(pointsman, &collector);
+        let flag = if recorded { "01" } else { "00" };
+        let sent = Context::parse(&headers["traceparent"]).expect("a valid traceparent");
+        assert_eq!(sent.sampled, recorded);
+        assert!(headers["traceparent"].ends_with(&format!("-{flag}")));
+        assert!(!headers.contains_key("tracestate"));
+        assert_eq!(spans.len(), if recorded { 2 } else { 0 });
+        if recorded {
+            let server = spans.iter().find(|s| s["name"] == "POST /events").unwrap();
+            assert!(server.get("parentSpanId").is_none());
+            assert!(spans.iter().all(|s| s["traceId"] == hex(&sent.trace_id)));
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn a_refused_request_still_has_a_span_that_says_so() {
+    let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+    let dir = TempDir::new().unwrap();
+    let path = traced(&dir, &receiver.url(), &collector.url(), "1", "");
+    let pointsman = Pointsman::run(path);
+    assert_eq!(pointsman.post("unrouted", ""), 422);
+    let spans = spans_after_stopping(pointsman, &collector);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        attribute(&spans[0], "http.response.status_code").unwrap()["intValue"],
+        "422"
+    );
+    assert_eq!(spans[0]["status"]["code"], 2);
+    assert_eq!(spans[0]["status"]["message"], "answered 422");
+}
+
+#[test]
+fn every_attempt_is_a_span_and_a_failed_one_says_why() {
+    let collector = Receiver::ok();
+    let receiver = Receiver::new(|n, _| status(if n == 1 { 503 } else { 200 }));
+    let dir = TempDir::new().unwrap();
+    let retry = ", retry: { backoff: 10ms, max_backoff: 20ms }";
+    let path = traced(&dir, &receiver.url(), &collector.url(), "1", retry);
+    let pointsman = Pointsman::run(path);
+    pointsman.post("t", "");
+    eventually("retried", || receiver.requests().len() == 2);
+    let sent: Vec<String> = receiver
+        .requests()
+        .iter()
+        .map(|r| r.headers["traceparent"].clone())
+        .collect();
+
+    let spans = spans_after_stopping(pointsman, &collector);
+    let server = spans.iter().find(|s| s["name"] == "POST /events").unwrap();
+    let mut attempts: Vec<_> = spans.iter().filter(|s| s["name"] == "deliver a").collect();
+    attempts.sort_by_key(|s| {
+        attribute(s, "pointsman.attempt").unwrap()["intValue"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    });
+    assert_eq!(attempts.len(), 2);
+    // Siblings under the span that took the event in, each with its own id.
+    assert!(attempts
+        .iter()
+        .all(|s| s["parentSpanId"] == server["spanId"]));
+    assert_ne!(attempts[0]["spanId"], attempts[1]["spanId"]);
+    assert_eq!(attempts[0]["status"]["message"], "status 503");
+    assert_eq!(
+        attribute(attempts[0], "http.response.status_code").unwrap()["intValue"],
+        "503"
+    );
+    assert!(attempts[1].get("status").is_none());
+    for (header, span) in sent.iter().zip(&attempts) {
+        assert!(
+            header.contains(span["spanId"].as_str().unwrap()),
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn a_collector_that_is_down_costs_spans_and_nothing_else() {
+    let receiver = Receiver::ok();
+    let dir = TempDir::new().unwrap();
+    let path = traced(
+        &dir,
+        &receiver.url(),
+        "http://127.0.0.1:1/v1/traces",
+        "1",
+        "",
+    );
+    let pointsman = Pointsman::run(path);
+    assert_eq!(pointsman.post("t", ""), 202);
+    eventually("delivered", || receiver.requests().len() == 1);
+    // Sent every five seconds.
+    let dropped = || pointsman.metric(r#"pointsman_spans_total{result="dropped"}"#);
+    eventually("dropped", || dropped() == Some(2));
+    assert_eq!(
+        pointsman.metric(r#"pointsman_spans_total{result="exported"}"#),
+        Some(0)
+    );
+    assert!(pointsman
+        .stderr
+        .lock()
+        .unwrap()
+        .contains("cannot send spans to the collector"));
+    assert_eq!(pointsman.post("t", ""), 202);
+}
+
+#[test]
+fn spans_are_counted_when_they_reach_the_collector() {
+    let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+    let dir = TempDir::new().unwrap();
+    let path = traced(&dir, &receiver.url(), &collector.url(), "1", "");
+    let pointsman = Pointsman::run(path);
+    pointsman.post("t", "");
+    eventually("exported", || {
+        pointsman.metric(r#"pointsman_spans_total{result="exported"}"#) == Some(2)
+    });
+    assert_eq!(
+        pointsman.metric(r#"pointsman_spans_total{result="dropped"}"#),
+        Some(0)
+    );
+}
+
+#[test]
+fn nothing_about_spans_is_reported_with_tracing_off() {
+    let receiver = Receiver::ok();
+    let dir = TempDir::new().unwrap();
+    let pointsman = Pointsman::run(config(&dir, &receiver.url(), "", ""));
+    pointsman.post("t", "");
+    assert_eq!(pointsman.metric("pointsman_spans_total"), None);
+    assert!(!pointsman.stderr.lock().unwrap().contains("tracing"));
+}
+
+#[test]
+fn a_reload_that_changes_tracing_is_refused() {
+    let (collector, receiver) = (Receiver::ok(), Receiver::ok());
+    let dir = TempDir::new().unwrap();
+    let path = traced(&dir, &receiver.url(), &collector.url(), "0.5", "");
+    let pointsman = Pointsman::run(path.clone());
+    let reloads = |result: &str| {
+        pointsman.metric(&format!(
+            r#"pointsman_config_reloads_total{{result="{result}"}}"#
+        ))
+    };
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, yaml.replace("sample: 0.5", "sample: 0.7")).unwrap();
+    pointsman.signal("-HUP");
+    eventually("refused", || reloads("refused") == Some(1));
+    assert_eq!(reloads("applied"), Some(0));
+    assert!(pointsman
+        .stderr
+        .lock()
+        .unwrap()
+        .contains("tracing cannot change without a restart"));
+}
+
+#[test]
+fn a_line_about_an_event_given_up_on_has_its_trace_id() {
+    let receiver = Receiver::new(|_, _| status(400));
+    let dir = TempDir::new().unwrap();
+    // Off, so the trace id is the one that came with the request.
+    let pointsman = Pointsman::run(config(&dir, &receiver.url(), "", ""));
+    pointsman.post("t", &format!("traceparent: 00-{TRACE}-{PARENT}-01\r\n"));
+    eventually("logged", || {
+        pointsman.stderr.lock().unwrap().contains("dead-lettered")
+    });
+    let log = pointsman.stderr.lock().unwrap().clone();
+    let line = log
+        .lines()
+        .find(|line| line.contains("dead-lettered"))
+        .unwrap();
+    assert!(
+        line.contains("event `1` for `a`") && line.contains("status 400"),
+        "{line}"
+    );
+    assert!(line.ends_with(&format!("trace_id={TRACE}")), "{line}");
+    assert!(
+        log.lines()
+            .any(|l| l.contains("is failing") && l.ends_with(&format!("trace_id={TRACE}"))),
+        "{log}"
+    );
 }

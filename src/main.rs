@@ -13,6 +13,7 @@ use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::metrics;
 use pointsman::server::Server;
+use pointsman::trace::Tracer;
 
 const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
 
@@ -94,6 +95,11 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
     runtime.block_on(async {
         let config = Arc::new(Live::new(config));
         let log = Arc::new(log);
+        // Tracing is read once: a reload that changes it is refused.
+        if let Some(tracing) = config.get().tracing.clone() {
+            let tracer = Tracer::start(&tracing).map_err(|error| error.to_string())?;
+            log.set_tracer(tracer);
+        }
         // Bound first, so that nothing is delivered if the address is taken.
         let server = Server::bind(config.clone(), log.clone())
             .await
@@ -113,6 +119,13 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         }
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
+        if let Some(tracing) = &config.get().tracing {
+            eprintln!(
+                "tracing to {}, recording {}% of new traces",
+                tracing.endpoint,
+                tracing.sample * 100.0
+            );
+        }
         let (stop_server, stopped) = oneshot::channel::<()>();
         let server = tokio::spawn(server.run_until(async {
             let _ = stopped.await;
@@ -125,7 +138,12 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
 
         eprintln!("stopping");
         let _ = stop_server.send(());
-        let finish = async { tokio::join!(server, delivery.shutdown()) };
+        let finish = async {
+            let stopped = tokio::join!(server, delivery.shutdown());
+            // After the last spans have ended.
+            log.tracer().flush().await;
+            stopped
+        };
         tokio::select! {
             _ = finish => {}
             () = tokio::time::sleep(GRACE) => {

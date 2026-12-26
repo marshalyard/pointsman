@@ -1,7 +1,6 @@
 # pointsman design
 
-Status: **in progress**. Milestones 1 to 5 are built, and version 0.1 is the first release.
-Milestone 6, tracing, is designed here and not built.
+Status: **in progress**. Milestones 1 to 6 are built, and version 0.1 is the first release.
 
 A single binary that receives CloudEvents over HTTP, routes them by their attributes and
 delivers them. Where reliability conflicts with speed or footprint, reliability wins.
@@ -270,7 +269,7 @@ disk errors. Killing a process does not test power loss.
 3. HTTP ingest
 4. Delivery, retries, dead-letter
 5. Reload, metrics, shutdown, dead-letter size limit, Docker image
-6. Tracing, and the usage counters named above
+6. Tracing, and the usage counters named above (built)
 
 Later, if asked for: dead-letter replay, brokers, a PostgreSQL outbox source,
 ordering.

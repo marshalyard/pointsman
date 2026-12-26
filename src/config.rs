@@ -14,6 +14,16 @@ pub struct Config {
     pub storage: Storage,
     pub destinations: BTreeMap<String, Destination>,
     pub routes: Vec<Route>,
+    /// Absent unless an endpoint is named.
+    pub tracing: Option<Tracing>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tracing {
+    pub endpoint: http::Uri,
+    /// The share of new traces that are recorded, from 0 to 1.
+    pub sample: f64,
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +98,8 @@ struct File {
     storage: StorageFile,
     #[serde(default)]
     defaults: Overrides,
+    #[serde(default)]
+    tracing: TracingFile,
     destinations: BTreeMap<String, DestinationFile>,
     routes: Vec<RouteFile>,
 }
@@ -115,6 +127,15 @@ struct StorageFile {
     max_disk: Option<String>,
     durability: Option<Durability>,
     group_commit_wait: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TracingFile {
+    endpoint: Option<String>,
+    sample: Option<f64>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -179,6 +200,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
 
     let server = check.server(file.server);
     let storage = check.storage(file.storage);
+    let tracing = check.tracing(file.tracing);
 
     let builtin = Settings {
         concurrency: 32,
@@ -244,6 +266,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             storage,
             destinations,
             routes,
+            tracing,
         }),
         _ => Err(Errors(check.errors)),
     }
@@ -328,6 +351,22 @@ impl Check<'_> {
         })
     }
 
+    /// `None` when no endpoint is named: tracing is off.
+    fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
+        let endpoint = raw.endpoint?;
+        let endpoint = self.url("tracing.endpoint", &endpoint);
+        let sample = raw.sample.unwrap_or(0.1);
+        if !(0.0..=1.0).contains(&sample) {
+            self.fail("tracing.sample", "must be from 0 to 1");
+        }
+        let headers = self.headers("tracing", raw.headers);
+        Some(Tracing {
+            endpoint: endpoint?,
+            sample,
+            headers,
+        })
+    }
+
     fn storage(&mut self, raw: StorageFile) -> Option<Storage> {
         let path = self.value(
             "storage.path",
@@ -404,6 +443,68 @@ impl Check<'_> {
         }
     }
 
+    /// The headers of a destination or the collector, each checked.
+    fn headers(&mut self, at: &str, raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::new();
+        for (header, value) in raw {
+            let field = format!("{at}.headers.{header}");
+            let framing = ["content-length", "transfer-encoding", "host", "connection"];
+            if framing.iter().any(|name| header.eq_ignore_ascii_case(name)) {
+                self.fail(&field, "this header is set by pointsman");
+            }
+            if header.is_empty()
+                || !header
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+            {
+                self.fail(&field, "is not a valid header name");
+            }
+            let Some(value) = self.text(&field, &value) else {
+                continue;
+            };
+            // The value may be a secret, so it is not repeated in the message.
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                self.fail(&field, "the value holds a control character");
+            }
+            headers.insert(header, value);
+        }
+        headers
+    }
+
+    /// An http or https URL with a host and no user name or password.
+    fn url(&mut self, field: &str, raw: &str) -> Option<http::Uri> {
+        let text = self.text(field, raw)?;
+        let url: http::Uri = match text.parse() {
+            Ok(url) => url,
+            Err(problem) => {
+                self.fail(field, &format!("not a URL: {problem}"));
+                return None;
+            }
+        };
+        if url
+            .authority()
+            .is_some_and(|authority| authority.as_str().contains('@'))
+        {
+            self.fail(
+                field,
+                "must not hold a user name or password; set an authorization header in `headers`",
+            );
+            return None;
+        }
+        match url.scheme_str() {
+            Some("http" | "https") if url.host().is_some_and(|host| !host.is_empty()) => {}
+            Some("http" | "https") | None => {
+                self.fail(field, "needs a scheme and a host, such as http://host/path");
+                return None;
+            }
+            Some(other) => {
+                self.fail(field, &format!("`{other}` is not http or https"));
+                return None;
+            }
+        }
+        Some(url)
+    }
+
     fn destination(
         &mut self,
         name: &str,
@@ -427,62 +528,8 @@ impl Check<'_> {
             dead_letter_max_size: raw.dead_letter_max_size,
         };
         let settings = self.settings(&at, overrides, defaults);
-        let mut headers = BTreeMap::new();
-        for (header, value) in raw.headers {
-            let field = format!("{at}.headers.{header}");
-            let framing = ["content-length", "transfer-encoding", "host", "connection"];
-            if framing.iter().any(|name| header.eq_ignore_ascii_case(name)) {
-                self.fail(&field, "this header is set by pointsman");
-            }
-            if header.is_empty()
-                || !header
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
-            {
-                self.fail(&field, "is not a valid header name");
-            }
-            let Some(value) = self.text(&field, &value) else {
-                continue;
-            };
-            // The value may be a secret, so it is not repeated in the message.
-            if value.chars().any(|c| c.is_control() && c != '\t') {
-                self.fail(&field, "the value holds a control character");
-            }
-            headers.insert(header, value);
-        }
-        let field = format!("{at}.url");
-        let text = self.text(&field, &raw.url)?;
-        let url: http::Uri = match text.parse() {
-            Ok(url) => url,
-            Err(problem) => {
-                self.fail(&field, &format!("not a URL: {problem}"));
-                return None;
-            }
-        };
-        if url
-            .authority()
-            .is_some_and(|authority| authority.as_str().contains('@'))
-        {
-            self.fail(
-                &field,
-                "must not hold a user name or password; set an authorization header in `headers`",
-            );
-            return None;
-        }
-        match url.scheme_str() {
-            Some("http" | "https") if url.host().is_some_and(|host| !host.is_empty()) => {}
-            Some("http" | "https") | None => {
-                self.fail(
-                    &field,
-                    "needs a scheme and a host, such as http://host/path",
-                );
-                return None;
-            }
-            Some(other) => {
-                self.fail(&field, &format!("`{other}` is not http or https"));
-                return None;
-            }
-        }
+        let headers = self.headers(&at, raw.headers);
+        let url = self.url(&format!("{at}.url"), &raw.url)?;
         Some(Destination {
             url,
             concurrency: settings.concurrency,
