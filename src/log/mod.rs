@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
 use crate::metrics::Metrics;
+use crate::tenant::{Accounts, Held, Limit, Limits, DEFAULT};
 use telegraph::trace::Tracer;
 
 pub use segment::Reader;
@@ -71,6 +72,8 @@ pub enum AppendError {
     Busy,
     /// The disk limit is reached.
     Full,
+    /// The tenant has reached one of its own limits.
+    Limited(Limit),
     /// A write or sync failed; nothing more will be stored.
     Stopped,
 }
@@ -80,6 +83,9 @@ impl std::fmt::Display for AppendError {
         f.write_str(match self {
             Self::Busy => "too many appends are waiting",
             Self::Full => "the disk limit is reached",
+            Self::Limited(limit) => {
+                return write!(f, "the tenant has reached its `{}`", limit.as_str())
+            }
             Self::Stopped => "the log has stopped",
         })
     }
@@ -115,9 +121,14 @@ struct Shared {
     /// Bytes of other files that count against the disk limit.
     other_bytes: AtomicU64,
     max_disk: AtomicU64,
+    accounts: Mutex<Accounts>,
 }
 
 impl Shared {
+    fn accounts(&self) -> MutexGuard<'_, Accounts> {
+        self.accounts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn segments(&self) -> MutexGuard<'_, Vec<segment::Segment>> {
         self.segments.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -167,6 +178,7 @@ impl Log {
             committed: watch::Sender::new(next),
             other_bytes: AtomicU64::new(0),
             max_disk: AtomicU64::new(options.max_disk),
+            accounts: Mutex::default(),
         });
         let (requests, incoming) = sync_channel(options.queue);
         let writer = writer::Writer::new(shared.clone(), active, options.clone());
@@ -187,11 +199,16 @@ impl Log {
         })
     }
 
-    /// Queues a record to be stored. Never blocks.
+    /// Queues a record of the default tenant to be stored. Never blocks.
     pub fn append(&self, record: Vec<u8>) -> Result<Pending, AppendError> {
+        self.append_for(DEFAULT, record)
+    }
+
+    /// Queues a record to be stored, which counts towards the limits of `tenant`. Never blocks.
+    pub fn append_for(&self, tenant: &str, record: Vec<u8>) -> Result<Pending, AppendError> {
         let (done, pending) = oneshot::channel();
         let requests = self.requests.as_ref().ok_or(AppendError::Stopped)?;
-        let record = Some(record);
+        let record = Some((tenant.to_string(), record));
         match requests.try_send(writer::Request { record, done }) {
             Ok(()) => Ok(Pending(pending)),
             Err(TrySendError::Full(_)) => Err(AppendError::Busy),
@@ -253,12 +270,47 @@ impl Log {
         self.shared.committed.subscribe()
     }
 
-    /// Records that other files counted against the disk limit went from `before` to `now`
-    /// bytes.
-    pub fn count_other_files(&self, before: u64, now: u64) {
+    /// Records that other files of `tenant`, counted against the disk limit, went from holding
+    /// `before` to `now`.
+    pub fn count_other_files(&self, tenant: &str, before: Held, now: Held) {
+        let total = &self.shared.other_bytes;
         // Added first, so that the total never dips below zero.
-        self.shared.other_bytes.fetch_add(now, Ordering::Relaxed);
-        self.shared.other_bytes.fetch_sub(before, Ordering::Relaxed);
+        total.fetch_add(now.bytes, Ordering::Relaxed);
+        total.fetch_sub(before.bytes, Ordering::Relaxed);
+        self.shared.accounts().files(tenant, before, now);
+    }
+
+    /// Replaces the limits of all tenants.
+    pub fn set_limits(&self, limits: &BTreeMap<String, Limits>) {
+        self.shared.accounts().set_limits(limits);
+    }
+
+    /// Counts an event of `tenant` towards how many it may send in a second.
+    pub fn arrives(&self, tenant: &str) -> Result<(), Limit> {
+        self.shared.accounts().arrives(tenant, Instant::now())
+    }
+
+    /// Counts a record that was there when the log was opened.
+    pub fn count_stored(&self, tenant: &str, offset: u64, record: &[u8]) {
+        let bytes = segment::HEADER + record.len() as u64;
+        self.shared.accounts().stored(tenant, offset, bytes);
+    }
+
+    /// Says that all destinations of `tenant` are past the records before `offset`.
+    pub fn passed(&self, tenant: &str, offset: u64) {
+        self.shared.accounts().passed(tenant, offset);
+    }
+
+    /// The bytes on disk and the waiting events of `tenant`.
+    pub fn used_by(&self, tenant: &str) -> (u64, u64) {
+        self.shared.accounts().used(tenant)
+    }
+
+    /// How many segments were started after the one that holds `offset`. None of them can be deleted
+    /// while a destination is still there.
+    pub fn segments_after(&self, offset: u64) -> usize {
+        let segments = self.shared.segments();
+        segments.iter().filter(|s| s.base > offset).count()
     }
 
     pub fn reader(&self, from: u64) -> Reader {

@@ -66,7 +66,10 @@ fn check(path: &str) -> ExitCode {
             println!(
                 "ok: {}, {}",
                 count(config.destinations.len(), "destination"),
-                count(config.routes.len(), "route")
+                count(
+                    config.tenants.values().map(|t| t.routes.len()).sum(),
+                    "route"
+                )
             );
             ExitCode::SUCCESS
         }

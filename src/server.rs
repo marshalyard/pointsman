@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{ALLOW, AUTHORIZATION, WWW_AUTHENTICATE};
+use http::header::{ALLOW, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use telegraph::access::Ask;
@@ -25,11 +25,10 @@ use crate::log::{AppendError, Log};
 use crate::metrics;
 use crate::record::Record;
 use crate::route;
+use crate::tenant::{split_path, Limit, DEFAULT};
 
-/// Where events are posted.
+/// Where events are posted, after the tenant that they are for.
 const PATH: &str = "/events";
-/// What a policy calls that.
-const EVENTS: &str = "pointsman:default:events";
 /// The most connections served at once. Further ones wait to be accepted.
 const MAX_CONNECTIONS: usize = 4096;
 /// Files held for things that are not connections: the log and what reads it, retry journals,
@@ -103,6 +102,14 @@ impl Server {
     }
 }
 
+/// Whose events are posted at this address, if any are.
+fn owner(path: &str) -> Option<&str> {
+    split_path(path)
+        // In the name of a permission, no tenant means the whole installation.
+        .filter(|(tenant, rest)| !tenant.is_empty() && *rest == PATH)
+        .map(|(tenant, _)| tenant)
+}
+
 async fn respond(state: State, body_timeout: Duration, request: Request<Incoming>) -> Reply {
     let metrics = || {
         state
@@ -113,7 +120,8 @@ async fn respond(state: State, body_timeout: Duration, request: Request<Incoming
     if let Some(answer) = operate(&request, || readiness(&state), metrics) {
         return answer;
     }
-    let posting = request.uri().path() == PATH;
+    let owner = owner(request.uri().path()).map(String::from);
+    let posting = owner.is_some();
     let log = state.log.clone();
     // A request that fails still gets its span.
     let mut span = None;
@@ -126,10 +134,20 @@ async fn respond(state: State, body_timeout: Duration, request: Request<Incoming
             .tracer()
             .start_span("POST /events", Kind::Server, incoming);
     }
-    let response = handle(state, body_timeout, request, &mut span).await;
+    // Names that nobody has are not counted, as anyone can make them up.
+    let tenants = state.config.get();
+    let label = owner
+        .as_deref()
+        .filter(|name| tenants.tenants.contains_key(*name));
+    let label = label.map_or(String::new(), |name| format!("{},", metrics::tenant(name)));
+    drop(tenants);
+    let response = match &owner {
+        Some(tenant) => handle(state, tenant, body_timeout, request, &mut span).await,
+        None => answer(StatusCode::NOT_FOUND, "post events to /events"),
+    };
     if posting {
         let code = response.status().as_u16();
-        let status = format!("status=\"{code}\"");
+        let status = format!("{label}status=\"{code}\"");
         log.metrics().add(metrics::INGEST, &status, 1);
         if let Some(mut span) = span {
             span.number("http.response.status_code", i64::from(code));
@@ -185,6 +203,11 @@ fn gauges(state: &State) -> Vec<(&'static str, String, u64)> {
         (metrics::DISK_USED, String::new(), log.used_bytes()),
         (metrics::DISK_LIMIT, String::new(), log.max_disk()),
     ];
+    for name in state.config.get().tenants.keys() {
+        let (bytes, waiting) = log.used_by(name);
+        gauges.push((metrics::TENANT_DISK, metrics::tenant(name), bytes));
+        gauges.push((metrics::TENANT_WAITING, metrics::tenant(name), waiting));
+    }
     let next = log.next_offset();
     for name in state.config.get().destinations.keys() {
         let unread = next.saturating_sub(log.cursor(name).unwrap_or(0));
@@ -199,13 +222,11 @@ fn gauges(state: &State) -> Vec<(&'static str, String, u64)> {
 
 async fn handle(
     state: State,
+    tenant: &str,
     body_timeout: Duration,
     request: Request<Incoming>,
     span: &mut Option<Active>,
 ) -> Reply {
-    if request.uri().path() != PATH {
-        return answer(StatusCode::NOT_FOUND, "post events to /events");
-    }
     if request.method() != Method::POST {
         let response = answer(StatusCode::METHOD_NOT_ALLOWED, "only POST is served");
         return with(response, ALLOW, "POST");
@@ -213,7 +234,7 @@ async fn handle(
     // Held while the request is read, so that a reload does not change its limits half way.
     let config = state.config.get();
     let (mut head, body) = request.into_parts();
-    let sender = match sender(&state, &config, &mut head.headers) {
+    let sender = match sender(&state, &config, tenant, &mut head.headers) {
         Ok(sender) => sender,
         Err(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
             return with(refusal, WWW_AUTHENTICATE, "Bearer");
@@ -260,25 +281,34 @@ async fn handle(
     if let Some((guard, sender)) = sender {
         let parent = trace.get("traceparent");
         let id = parent.and_then(|parent| trace::trace_id(parent));
-        if let Err(refusal) = permitted(guard, &sender, &event.attributes, id.as_deref()) {
+        if let Err(refusal) = permitted(guard, &sender, tenant, &event.attributes, id.as_deref()) {
             return refusal;
         }
+    }
+    if !config.tenants.contains_key(tenant) {
+        return no_tenant();
+    }
+    // Only counted here, so that nobody can use up the events of a tenant without its permission.
+    if let Err(limit) = state.log.arrives(tenant) {
+        return limited(&state, tenant, limit);
     }
     // Routed by the config of this moment, which stays current until the record is queued: a
     // reload that has replaced it can then count on no more records following the old routes.
     let queued = state.config.with(|config| {
-        let to = route::destinations(&config.routes, &event.attributes);
+        let routes = &config.tenants.get(tenant)?.routes;
+        let to = route::destinations(routes, &event.attributes);
         if to.is_empty() {
             return None;
         }
         let record = Record {
+            tenant: tenant.into(),
             to: to.into_iter().map(String::from).collect(),
             mode: event.mode,
             attributes: event.attributes.all().clone(),
             body: event.body,
             trace,
         };
-        Some(state.log.append(record.encode()))
+        Some(state.log.append_for(tenant, record.encode()))
     });
     let Some(queued) = queued else {
         return answer(
@@ -292,6 +322,7 @@ async fn handle(
     };
     match stored {
         Ok(_) => answer(StatusCode::ACCEPTED, ""),
+        Err(AppendError::Limited(limit)) => limited(&state, tenant, limit),
         Err(problem @ AppendError::Busy) => {
             answer(StatusCode::TOO_MANY_REQUESTS, &problem.to_string())
         }
@@ -305,9 +336,12 @@ async fn handle(
 fn sender<'a>(
     state: &'a State,
     config: &Config,
+    tenant: &str,
     headers: &mut HeaderMap,
 ) -> Result<Option<(&'a Guard, Name)>, Reply> {
     let token = config.server.bearer_token.as_ref();
+    // It says nothing of who sends it, so it is only good for the tenant that has always been there.
+    let token = token.filter(|_| tenant == DEFAULT);
     match (&state.guard, token.map(|token| carries(headers, token))) {
         (None, Some(false)) => Err(answer(
             StatusCode::UNAUTHORIZED,
@@ -323,15 +357,33 @@ fn sender<'a>(
     }
 }
 
+fn no_tenant() -> Reply {
+    answer(StatusCode::NOT_FOUND, "there is no such tenant here")
+}
+
+/// The answer to an event that its tenant has no room for. Others are not affected.
+fn limited(state: &State, tenant: &str, limit: Limit) -> Reply {
+    let labels = format!("{},limit=\"{}\"", metrics::tenant(tenant), limit.as_str());
+    state.log.metrics().add(metrics::LIMITED, &labels, 1);
+    let problem = AppendError::Limited(limit).to_string();
+    let response = answer(StatusCode::TOO_MANY_REQUESTS, &problem);
+    match limit {
+        Limit::Rate => with(response, RETRY_AFTER, "1"),
+        Limit::Disk | Limit::Waiting => response,
+    }
+}
+
 /// Whether `sender` may send this event. The facts are those that it is stored and routed with.
 fn permitted(
     guard: &Guard,
     sender: &Name,
+    tenant: &str,
     event: &Attributes,
     trace: Option<&str>,
 ) -> Result<(), Reply> {
-    let events = EVENTS.parse::<Name>();
-    let events = events.map_err(|problem| answer(StatusCode::INTERNAL_SERVER_ERROR, &problem))?;
+    let events = format!("pointsman:{tenant}:events").parse::<Name>();
+    // It is not a name that a tenant can have.
+    let events = events.map_err(|_| no_tenant())?;
     let facts = [("event.type", "type"), ("event.source", "source")];
     let facts = facts.map(|(fact, name)| Some((fact, event.all().get(name)?.as_str())));
     let facts: Vec<(&str, &str)> = facts.into_iter().flatten().collect();

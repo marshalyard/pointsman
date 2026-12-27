@@ -282,7 +282,7 @@ fn an_event_is_routed_by_the_config_current_when_it_is_stored() {
     std::thread::sleep(Duration::from_millis(100));
     // Reloaded while the body is still on its way.
     let mut changed = (*running.config.get()).clone();
-    changed.routes[0].to = vec!["audit".into()];
+    changed.tenants.get_mut("default").unwrap().routes[0].to = vec!["audit".into()];
     running.config.replace(changed);
     stream.write_all(body).unwrap();
     let mut response = String::new();

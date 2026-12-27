@@ -35,7 +35,7 @@ never interpreted, and is stored as received.
 | `403` | no policy lets the sender send this event |
 | `404` / `405` / `408` | other path / not `POST` / body not sent within 30 s |
 | `422` | no route matched |
-| `429` | ingest queue full |
+| `429` | ingest queue full, or the tenant has reached one of its limits |
 | `503` | disk limit reached, shutting down, or no usable permissions yet |
 
 ## Routing
@@ -52,11 +52,37 @@ With a `stationmaster` section, a sender signs a token with its own key, and a p
 
 - The sender is checked before the body is read. Whether it may send is decided after, with the `type` and
   `source` that the event is stored and routed with, and before any route is looked up.
+- The resource is `pointsman:<tenant>:events`.
 - Decisions use a copy of the policies, so nothing waits for stationmaster.
 - A destination with `sign_for: roundhouse` gets a new token for each attempt, valid for 60 seconds. Its
-  caller is `pointsman:default:destination/<name>`. This is a choice for each destination, because whoever
+  caller is `pointsman:<tenant>:destination/<name>`. This is a choice for each destination, because whoever
   receives the token could use it on roundhouse.
-- The older single token is still accepted while it is configured, and counted.
+- The older single token is still accepted while it is configured, and counted. It says nothing of who sends,
+  so it is only good for the tenant `default`.
+
+## Tenants
+
+Tenants share the process and the log, as
+[ADR 11](https://marshalyard.github.io/docs/adr/0011-shared-pointsman.html) decided, because writing
+together is what makes the log fast. Each has its own destinations and routes, and an event only meets
+those of its tenant.
+
+- **On disk,** a record names its tenant, and its destinations as `shop/resize`. Records of the tenant `default`
+  look as before. An older version refuses to start on events of other tenants, rather than lose them.
+- **Limits** are on disk space, waiting events, events per second and destinations. An event over a limit is
+  refused with `429`. What was accepted is never dropped because of a limit.
+- **What counts:** events in the log that some destination of the tenant has not passed, its retry journals and
+  its dead letters. An event may count twice for a moment, while it moves from one to another.
+- The rate is only counted for events that the sender may send, so that strangers cannot use it up.
+
+**A receiver that hangs** needed more than limits. The log frees space only behind the slowest destination, so
+one tenant's could keep every tenant's events on disk. With more than one tenant, a destination that
+has been a segment behind and busy for a second is therefore set aside: its waiting events move to its
+own journal, where they count for its tenant. They are written twice. An attempt that is under way still
+holds the log, for as long as the destination's `timeout`, so keep that short.
+
+**Still shared:** connections, the queue for writing, and one crash. Each destination also still reads the whole
+log, so the cost grows with the events of all tenants.
 
 ## Storage
 
@@ -183,9 +209,9 @@ What each tenant used ([observability](https://marshalyard.github.io/docs/archit
 is already counted, for pointsman as a whole and per destination, in `/metrics`: events received
 (`pointsman_ingest_requests_total` with `status="202"`), delivered
 (`pointsman_deliveries_total` with `result="delivered"`) and dead-lettered
-(`pointsman_dead_lettered_total`). They are not labelled by tenant: how a tenant is named, and how
-usage is collected and kept, is for the control plane's design, which decides whether it reads
-these counters or receives events.
+(`pointsman_dead_lettered_total`). They are labelled by `tenant`, as are its disk use and waiting events
+(`pointsman_tenant_disk_used_bytes`, `pointsman_tenant_waiting_events`). How usage is collected and kept is
+for the control plane's design, which decides whether it reads these counters or receives events.
 
 ## Tracing
 

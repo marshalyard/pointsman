@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use super::sync_dir;
+use crate::tenant::{file_name, from_file_name};
 
 /// Reads every cursor. One beyond `end` is pulled back to it: with `durability: interval` a
 /// power failure can lose records a destination had already finished, and new records will
@@ -28,14 +29,15 @@ pub(super) fn load(dir: &Path, end: u64) -> io::Result<BTreeMap<String, u64>> {
         })?;
         if offset > end {
             offset = end;
-            save(dir, &name, offset)?;
+            save(dir, &from_file_name(&name), offset)?;
         }
-        cursors.insert(name, offset);
+        cursors.insert(from_file_name(&name), offset);
     }
     Ok(cursors)
 }
 
 pub(super) fn save(dir: &Path, name: &str, offset: u64) -> io::Result<()> {
+    let name = file_name(name);
     let temporary = dir.join(format!("{name}.tmp"));
     let mut file = File::create(&temporary)?;
     let number = offset.to_string();

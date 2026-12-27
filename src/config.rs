@@ -11,17 +11,35 @@ use telegraph::guard;
 use telegraph::identity::Name;
 
 use crate::route::{Pattern, Route};
+use crate::tenant::{key, parts, Limits, DEFAULT};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server: Server,
     pub storage: Storage,
+    /// Of all tenants, by their [`key`].
     pub destinations: BTreeMap<String, Destination>,
-    pub routes: Vec<Route>,
+    /// By name. The default one is always there.
+    pub tenants: BTreeMap<String, Tenant>,
     /// Whom to ask who may send events. Without it, anyone with the token may, if one is set.
     pub stationmaster: Option<guard::Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+}
+
+impl Config {
+    pub fn limits(&self) -> BTreeMap<String, Limits> {
+        let all = self.tenants.iter();
+        all.map(|(name, tenant)| (name.clone(), tenant.limits))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tenant {
+    /// They name destinations by their [`key`], and only this tenant's.
+    pub routes: Vec<Route>,
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +116,31 @@ struct File {
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
+    destinations: Option<BTreeMap<String, DestinationFile>>,
+    routes: Option<Vec<RouteFile>>,
+    /// Those of the default tenant.
+    #[serde(default)]
+    limits: LimitsFile,
+    #[serde(default)]
+    tenants: BTreeMap<String, TenantFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantFile {
     destinations: BTreeMap<String, DestinationFile>,
     routes: Vec<RouteFile>,
+    #[serde(default)]
+    limits: LimitsFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    max_disk: Option<String>,
+    max_waiting: Option<u64>,
+    events_per_second: Option<u32>,
+    max_destinations: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -208,59 +249,169 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         smallest_limit,
     );
 
-    if file.destinations.is_empty() {
+    let alone = file.tenants.is_empty();
+    if alone && file.routes.is_none() {
+        check.fail("routes", "is missing");
+    }
+    if !alone && !connected {
+        // Anyone could say that they are any of them.
+        check.fail("tenants", "needs the `stationmaster` section");
+    }
+    let mut all = vec![Owned {
+        tenant: DEFAULT.into(),
+        at: String::new(),
+        destinations: file.destinations.unwrap_or_default(),
+        routes: file.routes.unwrap_or_default(),
+        limits: file.limits,
+    }];
+    for (tenant, raw) in file.tenants {
+        let at = format!("tenants.{tenant}");
+        if tenant == DEFAULT {
+            check.fail(&at, "what it has is outside of `tenants`");
+        }
+        check.short_name(&at, &tenant);
+        all.push(Owned {
+            tenant,
+            at: format!("{at}."),
+            destinations: raw.destinations,
+            routes: raw.routes,
+            limits: raw.limits,
+        });
+    }
+    if all.iter().all(|owned| owned.destinations.is_empty()) {
         check.fail("destinations", "at least one destination is needed");
     }
-    // A destination that fails to load is still a known name to the routes.
-    let names: Vec<String> = file.destinations.keys().cloned().collect();
-    // Some filesystems ignore case, so these would share a file.
-    let mut folded = std::collections::BTreeSet::new();
-    for name in &names {
-        if !folded.insert(name.to_ascii_lowercase()) {
-            check.fail(
-                &format!("destinations.{name}"),
-                "differs from another name only in case",
-            );
-        }
-    }
-    let destinations: BTreeMap<_, _> = file
-        .destinations
-        .into_iter()
-        .filter_map(|(name, raw)| {
-            if raw.sign_for.is_some() && !connected {
-                let problem = "needs the `stationmaster` section";
-                check.fail(&format!("destinations.{name}.sign_for"), problem);
-            }
-            let destination = destination(&mut check, &name, raw, defaults, smallest_limit)?;
-            Some((name, destination))
-        })
-        .collect();
-
-    let routes = file
-        .routes
-        .into_iter()
-        .enumerate()
-        .map(|(index, raw)| route(&mut check, index, raw))
-        .collect::<Vec<_>>();
-    for (index, route) in routes.iter().enumerate() {
-        for name in &route.to {
-            if !names.contains(name) {
-                check.fail(
-                    &format!("routes[{index}].to"),
-                    &format!("no destination `{name}`"),
-                );
-            }
-        }
+    let mut destinations = BTreeMap::new();
+    let mut tenants = BTreeMap::new();
+    // So that one tenant alone cannot fill the disk for the others.
+    let share = (!alone).then_some(storage.max_disk / 2);
+    for owned in all {
+        let count = owned.destinations.len();
+        let limits = limits(
+            &mut check,
+            &owned.at,
+            &owned.limits,
+            count,
+            share,
+            smallest_limit,
+        );
+        let routes = tenant(
+            &mut check,
+            owned,
+            connected,
+            defaults,
+            smallest_limit,
+            &mut destinations,
+        );
+        tenants.insert(
+            routes.0,
+            Tenant {
+                routes: routes.1,
+                limits,
+            },
+        );
     }
 
     check.finish(Config {
         server,
         storage,
         destinations,
-        routes,
+        tenants,
         stationmaster,
         tracing,
     })
+}
+
+/// What the file says about one tenant.
+struct Owned {
+    tenant: String,
+    /// What the fields of the file start with.
+    at: String,
+    destinations: BTreeMap<String, DestinationFile>,
+    routes: Vec<RouteFile>,
+    limits: LimitsFile,
+}
+
+fn limits(
+    check: &mut Check,
+    at: &str,
+    raw: &LimitsFile,
+    destinations: usize,
+    share: Option<u64>,
+    smallest_limit: u64,
+) -> Limits {
+    let field = format!("{at}limits.max_disk");
+    let max_disk = raw.max_disk.clone().map(|text| {
+        let limit = check.value(&field, Some(text), u64::MAX, size);
+        if limit < smallest_limit {
+            let problem = "must be at least four times server.max_event_size";
+            check.fail(&field, problem);
+        }
+        limit
+    });
+    if raw.max_waiting == Some(0) {
+        check.fail(&format!("{at}limits.max_waiting"), "must be at least 1");
+    }
+    if raw.events_per_second == Some(0) {
+        let field = format!("{at}limits.events_per_second");
+        check.fail(&field, "must be at least 1");
+    }
+    if let Some(most) = raw.max_destinations.filter(|most| destinations > *most) {
+        let problem = format!("{destinations} are more than its limit of {most}");
+        check.fail(&format!("{at}destinations"), &problem);
+    }
+    Limits {
+        max_disk: max_disk.or(share),
+        max_waiting: raw.max_waiting,
+        events_per_second: raw.events_per_second,
+    }
+}
+
+/// Adds the destinations of one tenant to `all`, and returns its name and routes.
+fn tenant(
+    check: &mut Check,
+    raw: Owned,
+    connected: bool,
+    defaults: Settings,
+    smallest_limit: u64,
+    all: &mut BTreeMap<String, Destination>,
+) -> (String, Vec<Route>) {
+    let Owned { tenant, at, .. } = raw;
+    // A destination that fails to load is still a known name to the routes.
+    let names: Vec<String> = raw.destinations.keys().cloned().collect();
+    // Some filesystems ignore case, so these would share a file.
+    let mut folded = std::collections::BTreeSet::new();
+    for name in &names {
+        if !folded.insert(name.to_ascii_lowercase()) {
+            check.fail(
+                &format!("{at}destinations.{name}"),
+                "differs from another name only in case",
+            );
+        }
+    }
+    for (name, raw) in raw.destinations {
+        let field = format!("{at}destinations.{name}");
+        if raw.sign_for.is_some() && !connected {
+            let problem = "needs the `stationmaster` section";
+            check.fail(&format!("{field}.sign_for"), problem);
+        }
+        let key = key(&tenant, &name);
+        let made = destination(check, &field, &key, &name, raw, defaults, smallest_limit);
+        all.extend(made.map(|destination| (key, destination)));
+    }
+    let routes = raw.routes.into_iter().enumerate().map(|(index, raw)| {
+        let field = format!("{at}routes[{index}]");
+        let mut route = route(check, &field, raw);
+        for name in &mut route.to {
+            if !names.contains(name) {
+                check.fail(&format!("{field}.to"), &format!("no destination `{name}`"));
+            }
+            *name = self::key(&tenant, name);
+        }
+        route
+    });
+    let routes = routes.collect();
+    (tenant, routes)
 }
 
 #[derive(Clone, Copy)]
@@ -375,19 +526,20 @@ fn settings(
 
 fn destination(
     check: &mut Check,
+    at: &str,
+    key: &str,
     name: &str,
     raw: DestinationFile,
     defaults: Settings,
     smallest_limit: u64,
 ) -> Option<Destination> {
-    let at = format!("destinations.{name}");
     // Names become file names on disk.
     if name.is_empty()
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
     {
-        check.fail(&at, "a name may hold only letters, digits, `_` and `-`");
+        check.fail(at, "a name may hold only letters, digits, `_` and `-`");
     }
     let overrides = Overrides {
         concurrency: raw.concurrency,
@@ -396,11 +548,11 @@ fn destination(
         on_failure: raw.on_failure,
         dead_letter_max_size: raw.dead_letter_max_size,
     };
-    let settings = settings(check, &at, overrides, defaults, smallest_limit);
-    let headers = check.headers(&at, raw.headers);
+    let settings = settings(check, at, overrides, defaults, smallest_limit);
+    let headers = check.headers(at, raw.headers);
     let signed = raw
         .sign_for
-        .and_then(|component| signed(check, &at, name, &component));
+        .and_then(|component| signed(check, at, key, &component));
     let url = check.url(&format!("{at}.url"), &raw.url)?;
     Some(Destination {
         url,
@@ -414,14 +566,15 @@ fn destination(
     })
 }
 
-fn signed(check: &mut Check, at: &str, name: &str, component: &str) -> Option<Signed> {
+fn signed(check: &mut Check, at: &str, key: &str, component: &str) -> Option<Signed> {
     let field = format!("{at}.sign_for");
     // Anyone else could use the token to call the functions.
     if component != "roundhouse" {
         check.fail(&field, "can only be `roundhouse`");
         return None;
     }
-    let caller = format!("pointsman:default:destination/{name}").parse();
+    let (tenant, name) = parts(key);
+    let caller = format!("pointsman:{tenant}:destination/{name}").parse();
     let signed = caller.and_then(|caller| {
         let audience = guard::component(component)?;
         Ok(Signed { caller, audience })
@@ -429,13 +582,13 @@ fn signed(check: &mut Check, at: &str, name: &str, component: &str) -> Option<Si
     signed.map_err(|problem| check.fail(&field, &problem)).ok()
 }
 
-fn route(check: &mut Check, index: usize, raw: RouteFile) -> Route {
+fn route(check: &mut Check, at: &str, raw: RouteFile) -> Route {
     if raw.to.is_empty() {
-        check.fail(&format!("routes[{index}].to"), "names no destination");
+        check.fail(&format!("{at}.to"), "names no destination");
     }
     let mut matches = Vec::new();
     for (name, pattern) in raw.matches {
-        let field = format!("routes[{index}].match.{name}");
+        let field = format!("{at}.match.{name}");
         let valid = !name.is_empty()
             && name
                 .chars()

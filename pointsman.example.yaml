@@ -39,3 +39,18 @@ routes:
   - match: {}
     to: [audit]
     fallback: true
+# limits:                      # default none; what the tenant `default` may use, which has all of the above
+#   max_waiting: 100000
+# More tenants, each with its own destinations and routes. Needs the `stationmaster` section.
+# tenants:
+#   shop:                      # its events are sent to /tenants/shop/events
+#     limits:
+#       max_disk: 200MiB       # default half of storage.max_disk, once there are tenants
+#       max_waiting: 10000     # default none; events not delivered yet
+#       events_per_second: 50  # default none
+#       max_destinations: 10   # default none
+#     destinations:
+#       resize: { url: "http://roundhouse:8090/tenants/shop/functions/resize", sign_for: roundhouse }
+#     routes:
+#       - match: { type: "image.*" }
+#         to: [resize]

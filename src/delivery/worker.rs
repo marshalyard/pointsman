@@ -19,11 +19,17 @@ use crate::config::{Config, Destination, OnFailure};
 use crate::log::{Log, Reader};
 use crate::metrics;
 use crate::record::Record;
+use crate::tenant::{parts, Held};
 
 /// How often the cursor is saved. Events finished since then are sent again after a crash.
 const TICK: Duration = Duration::from_millis(200);
 /// How many records for other destinations are passed over before letting other tasks run.
 const SKIP: usize = 256;
+/// How long a destination may be behind before its events are moved out of the log. A burst is over
+/// sooner than that.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How many bytes of events are moved at once.
+const ASIDE: usize = 1 << 20;
 /// The least time between two log lines about events given up on, so that an outage does not
 /// write a line for every event.
 const GAVE_UP_EVERY: Duration = Duration::from_secs(1);
@@ -35,8 +41,11 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn bytes(&self) -> u64 {
-        self.journal.bytes() + self.dead.bytes()
+    fn held(&self) -> Held {
+        Held {
+            bytes: self.journal.bytes() + self.dead.bytes(),
+            events: self.journal.len() as u64,
+        }
     }
 
     /// Returns how many dead letters were discarded to stay within `limit`.
@@ -77,12 +86,14 @@ pub(super) struct Worker {
     /// Records from the log that are being sent, which the cursor must not pass.
     unsettled: BTreeSet<u64>,
     saved: u64,
-    /// Bytes of its files last counted against the disk limit.
-    counted: u64,
+    /// What its files held when they were last counted.
+    counted: Held,
     /// How many events its retry journal holds, for a reload to see.
     waiting: Arc<AtomicUsize>,
     in_flight: JoinSet<Attempt>,
     failing: bool,
+    /// Since when it has been too busy to read what is no longer the newest part of the log.
+    behind: Option<Instant>,
     /// When a line about an event given up on was last written, and how many were left out since.
     gave_up: Option<Instant>,
     left_out: u64,
@@ -117,8 +128,8 @@ impl Worker {
         stopping: watch::Receiver<bool>,
     ) -> Self {
         let saved = log.cursor(&name).unwrap_or(0);
-        let counted = store.bytes();
-        log.count_other_files(0, counted);
+        let counted = store.held();
+        log.count_other_files(parts(&name).0, Held::default(), counted);
         waiting.store(store.journal.len(), Ordering::Release);
         let labels = metrics::destination(&name);
         let pending = store.journal.len() as u64;
@@ -146,6 +157,7 @@ impl Worker {
             counted,
             in_flight: JoinSet::new(),
             failing: false,
+            behind: None,
             gave_up: None,
             left_out: 0,
         }
@@ -156,13 +168,13 @@ impl Worker {
     pub(super) async fn run(mut self) -> u64 {
         if let Err(problem) = self.deliver().await {
             if stopping(&problem) {
-                return self.counted;
+                return self.counted.bytes;
             }
             // Carrying on could lose events that have been acknowledged.
             eprintln!("fatal: delivering to `{}` failed: {problem}", self.name);
             std::process::exit(1);
         }
-        self.counted
+        self.counted.bytes
     }
 
     fn counted_attempt(&self, result: &str) {
@@ -197,7 +209,7 @@ impl Worker {
             }
             // Marked as seen before reading, so that nothing stored meanwhile is missed.
             committed.borrow_and_update();
-            let more = self.fill(destination)?;
+            let more = self.fill(destination)? || self.set_aside(&config, destination).await?;
             let room = self.in_flight.len() < destination.concurrency as usize;
             let journal = &self.store.as_ref().expect("not being written").journal;
             let until_due = journal
@@ -257,6 +269,46 @@ impl Worker {
         Ok(false)
     }
 
+    /// Moves events from the log to the journal if this destination cannot keep up. The log frees space
+    /// only behind the slowest destination, so without this one tenant's receiver that hangs would
+    /// fill the disk with the events of all others. Returns whether there may be more to move.
+    async fn set_aside(&mut self, config: &Config, destination: &Destination) -> io::Result<bool> {
+        let full = self.in_flight.len() >= destination.concurrency as usize;
+        // On its own, a tenant only harms itself, and is spared writing its events twice.
+        let shared = config.tenants.len() > 1;
+        if self.log.segments_after(self.position) == 0 {
+            self.behind = None;
+            return Ok(false);
+        }
+        if !shared || !full {
+            return Ok(false);
+        }
+        if self.behind.get_or_insert_with(Instant::now).elapsed() < PATIENCE {
+            return Ok(false);
+        }
+        let mut bytes = 0;
+        for _ in 0..SKIP {
+            let Some((offset, record)) = self.reader.next_record()? else {
+                break;
+            };
+            self.position = offset + 1;
+            if !decode(&record)?.to.contains(&self.name) {
+                continue;
+            }
+            let store = self.store.as_mut().expect("not being written");
+            store.journal.put(&record, 0, now());
+            bytes += record.len();
+            if bytes > ASIDE {
+                break;
+            }
+        }
+        // The cursor is only saved by this task, so it cannot pass them before they are written.
+        if bytes > 0 {
+            self.commit(destination, Vec::new()).await?;
+        }
+        Ok(true)
+    }
+
     fn start(
         &mut self,
         destination: &Destination,
@@ -280,7 +332,9 @@ impl Worker {
             event
                 .trace
                 .insert("traceparent".into(), span.context().header());
-            span.text("pointsman.destination", self.name.as_str());
+            let (tenant, name) = parts(&self.name);
+            span.text("pointsman.tenant", tenant);
+            span.text("pointsman.destination", name);
             span.number("pointsman.attempt", i64::from(number));
         }
         let (sender, destination) = (self.sender.clone(), destination.clone());
@@ -399,7 +453,12 @@ impl Worker {
                 }
             }
         }
+        self.commit(destination, settled).await
+    }
 
+    /// Writes what was staged, after which the cursor may pass `settled`.
+    async fn commit(&mut self, destination: &Destination, settled: Vec<u64>) -> io::Result<()> {
+        let labels = metrics::destination(&self.name);
         let mut store = self.store.take().expect("not being written");
         let limit = destination.dead_letter_max_size;
         let (store, written) = spawn_blocking(move || {
@@ -418,7 +477,7 @@ impl Worker {
                 .metrics()
                 .add(metrics::DISCARDED, &labels, discarded);
         }
-        self.count(store.bytes());
+        self.count(store.held());
         self.waiting.store(store.journal.len(), Ordering::Release);
         let pending = store.journal.len() as u64;
         self.log
@@ -432,15 +491,16 @@ impl Worker {
         Ok(())
     }
 
-    fn count(&mut self, bytes: u64) {
-        self.log.count_other_files(self.counted, bytes);
-        self.counted = bytes;
+    fn count(&mut self, held: Held) {
+        let tenant = parts(&self.name).0;
+        self.log.count_other_files(tenant, self.counted, held);
+        self.counted = held;
     }
 
     async fn save_progress(&mut self) -> io::Result<()> {
         // An operator may have removed dead letters.
-        let bytes = self.store.as_ref().expect("not being written").bytes();
-        self.count(bytes);
+        let held = self.store.as_ref().expect("not being written").held();
+        self.count(held);
         let cursor = self.unsettled.first().copied().unwrap_or(self.position);
         if cursor == self.saved {
             return Ok(());

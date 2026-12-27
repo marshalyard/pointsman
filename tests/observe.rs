@@ -187,26 +187,26 @@ fn metrics_count_what_came_in_and_what_became_of_it() {
     settle();
     let metric = |name: &str| pointsman.metric(name);
     assert_eq!(
-        metric(r#"pointsman_ingest_requests_total{status="202"}"#),
+        metric(r#"pointsman_ingest_requests_total{tenant="default",status="202"}"#),
         Some(1)
     );
     assert_eq!(
-        metric(r#"pointsman_ingest_requests_total{status="422"}"#),
+        metric(r#"pointsman_ingest_requests_total{tenant="default",status="422"}"#),
         Some(1)
     );
     let deliveries = |result: &str| {
         metric(&format!(
-            r#"pointsman_deliveries_total{{destination="a",result="{result}"}}"#
+            r#"pointsman_deliveries_total{{tenant="default",destination="a",result="{result}"}}"#
         ))
     };
     assert_eq!(deliveries("failed"), Some(1));
     assert_eq!(deliveries("delivered"), Some(1));
     assert_eq!(
-        metric(r#"pointsman_retries_pending{destination="a"}"#),
+        metric(r#"pointsman_retries_pending{tenant="default",destination="a"}"#),
         Some(0)
     );
     assert_eq!(
-        metric(r#"pointsman_unread_records{destination="a"}"#),
+        metric(r#"pointsman_unread_records{tenant="default",destination="a"}"#),
         Some(0)
     );
     assert!(metric("pointsman_disk_used_bytes").unwrap() > 0);
@@ -224,23 +224,24 @@ fn metrics_show_events_given_up_on_and_waiting() {
     let dir = TempDir::new().unwrap();
     let pointsman = Pointsman::run(config(&dir, &receiver.url(), "", ""));
     pointsman.post("t", "");
-    let letters = r#"pointsman_dead_lettered_total{destination="a"}"#;
+    let letters = r#"pointsman_dead_lettered_total{tenant="default",destination="a"}"#;
     eventually("dead-lettered", || pointsman.metric(letters) == Some(1));
-    let rejected = r#"pointsman_deliveries_total{destination="a",result="rejected"}"#;
+    let rejected =
+        r#"pointsman_deliveries_total{tenant="default",destination="a",result="rejected"}"#;
     assert_eq!(pointsman.metric(rejected), Some(1));
 
     let dir = TempDir::new().unwrap();
     let waiting = ", retry: { backoff: 1m }";
     let pointsman = Pointsman::run(config(&dir, "http://127.0.0.1:1/in", "", waiting));
     pointsman.post("t", "");
-    let pending = r#"pointsman_retries_pending{destination="a"}"#;
+    let pending = r#"pointsman_retries_pending{tenant="default",destination="a"}"#;
     eventually("waiting", || pointsman.metric(pending) == Some(1));
 
     let dir = TempDir::new().unwrap();
     let dropping = ", on_failure: drop";
     let pointsman = Pointsman::run(config(&dir, &receiver.url(), "", dropping));
     pointsman.post("t", "");
-    let dropped = r#"pointsman_dropped_total{destination="a"}"#;
+    let dropped = r#"pointsman_dropped_total{tenant="default",destination="a"}"#;
     eventually("dropped", || pointsman.metric(dropped) == Some(1));
 }
 

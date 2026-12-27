@@ -27,6 +27,7 @@ fn a_binary_event_is_delivered_in_binary_mode_with_the_configured_headers() {
         ("datacontenttype", "application/json"),
     ];
     gateway.send_record(Record {
+        tenant: "default".into(),
         to: vec!["a".into()],
         mode: Mode::Binary,
         attributes: attributes.map(|(k, v)| (k.into(), v.into())).into(),
@@ -55,6 +56,7 @@ fn a_structured_event_is_delivered_as_received() {
     let gateway = start(dir.path(), &[("a", "", receiver.url())]);
     let body = br#"{ "specversion": "1.0", "id": "1",  "data": 1.50 }"#.to_vec();
     gateway.send_record(Record {
+        tenant: "default".into(),
         to: vec!["a".into()],
         mode: Mode::Structured,
         attributes: [("type".into(), "t".into())].into(),
@@ -308,6 +310,7 @@ fn events_stored_for_a_destination_that_never_ran_count_as_waiting() {
     .unwrap();
     let log = Log::open(Options::new(&config.storage)).unwrap();
     let record = Record {
+        tenant: "default".into(),
         to: vec!["gone".into()],
         mode: Mode::Binary,
         attributes: Default::default(),
@@ -339,6 +342,7 @@ fn dead_letters_count_against_the_disk_limit() {
     let config = yaml(dir.path(), "4KiB", &[("a", "", receiver.url())]);
     let gateway = try_start(&config, false).unwrap();
     let record = Record {
+        tenant: "default".into(),
         to: vec!["a".into()],
         mode: Mode::Binary,
         attributes: Default::default(),

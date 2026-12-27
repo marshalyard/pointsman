@@ -113,7 +113,35 @@ whoever receives the token can call your functions for a minute.
 - `storage.path` now also holds pointsman's private key, `identity.key`. If it is lost, register the new
   one.
 - A change of `stationmaster` needs a restart.
-- Everything belongs to the tenant `default` for now.
+
+## Tenants
+
+Several tenants can share one pointsman. Each has its own destinations, routes and limits, under
+`tenants` in the config:
+
+```yaml
+tenants:
+  shop:
+    limits: { max_disk: 200MiB, max_waiting: 10000, events_per_second: 50 }
+    destinations:
+      resize: { url: "http://roundhouse:8090/tenants/shop/functions/resize", sign_for: roundhouse }
+    routes:
+      - match: { type: "image.*" }
+        to: [resize]
+```
+
+- Events for `shop` are sent to `/tenants/shop/events`, and only reach its own destinations. What is
+  outside of `tenants` belongs to the tenant `default`, at `/events`.
+- A sender needs a policy that allows `pointsman:SendEvent` on `pointsman:shop:events`. This is why tenants
+  need `stationmaster`. The old token only works for `default`.
+- **A tenant that reaches a limit gets `429`,** and the others notice nothing. `pointsman_limited_total`
+  counts it.
+- Once there are tenants, none may use more than half of `storage.max_disk`, unless its own `max_disk` says
+  otherwise. Dead letters count too, so a tenant whose events keep failing fills up until someone removes
+  them, or `dead_letter_max_size` does.
+- Files on disk are called `shop@resize`.
+- Connections and the queue for writing are still shared. Set `events_per_second` for a tenant that you do not
+  trust to keep to its share.
 
 ## Tracing
 

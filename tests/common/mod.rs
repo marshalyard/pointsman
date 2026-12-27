@@ -1,6 +1,8 @@
 //! Helpers for driving delivery without the HTTP server.
 #![allow(dead_code)]
 
+pub mod program;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -189,6 +191,7 @@ pub fn start(dir: &Path, destinations: &[(&str, &str, String)]) -> Gateway {
 impl Gateway {
     pub fn send(&self, to: &[&str], body: &str) {
         self.send_record(Record {
+            tenant: "default".into(),
             to: to.iter().map(|s| s.to_string()).collect(),
             mode: Mode::Binary,
             attributes: [

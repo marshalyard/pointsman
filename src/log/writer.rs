@@ -21,8 +21,8 @@ const BATCH_BYTES: usize = 4 << 20;
 type Done = oneshot::Sender<Result<u64, AppendError>>;
 
 pub(super) struct Request {
-    /// `None` only asks to hear when everything queued before it is stored.
-    pub record: Option<Vec<u8>>,
+    /// The tenant and what to store. `None` only asks to hear when everything queued before it is stored.
+    pub record: Option<(String, Vec<u8>)>,
     pub done: Done,
 }
 
@@ -87,7 +87,12 @@ impl Writer {
             Durability::Interval => Duration::ZERO,
         };
         let deadline = Instant::now() + wait;
-        let size = |request: &Request| request.record.as_ref().map_or(0, Vec::len);
+        let size = |request: &Request| {
+            request
+                .record
+                .as_ref()
+                .map_or(0, |(_, record)| record.len())
+        };
         let mut bytes = size(&first);
         let mut batch = vec![first];
         while batch.len() < BATCH_RECORDS && bytes < BATCH_BYTES {
@@ -118,7 +123,7 @@ impl Writer {
         let mut flushes = Vec::new();
 
         for Request { record, done } in batch {
-            let Some(record) = record else {
+            let Some((tenant, record)) = record else {
                 flushes.push(done);
                 continue;
             };
@@ -133,6 +138,11 @@ impl Writer {
                 let _ = done.send(Err(AppendError::Full));
                 continue;
             };
+            // The lock is not held while writing. Nobody else adds to what a tenant has stored.
+            if let Err(limit) = self.shared.accounts().room(&tenant, size) {
+                let _ = done.send(Err(AppendError::Limited(limit)));
+                continue;
+            }
             if rotate {
                 self.write(&mut buffer)?;
                 self.sync()?;
@@ -143,6 +153,7 @@ impl Writer {
             let after_sync = self.unsynced_since.is_none() && buffer.is_empty();
             segment::encode(&record, length, after_sync, active.salt, &mut buffer);
             used += needed;
+            self.shared.accounts().stored(&tenant, next, size);
             accepted.push((done, next));
             next += 1;
         }

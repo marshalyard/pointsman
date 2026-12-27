@@ -9,3 +9,4 @@ pub mod metrics;
 pub mod record;
 pub mod route;
 pub mod server;
+pub mod tenant;

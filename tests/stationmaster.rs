@@ -1,178 +1,22 @@
-//! Who may send an event when stationmaster is asked, and how deliveries are signed. With the real
-//! program, and telegraph's stand-in for stationmaster.
+//! Who may send an event when stationmaster is asked, and how deliveries are signed.
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use telegraph::guard::component;
-use telegraph::identity::{Identity, Signer, Signers, SHORT};
-use telegraph::testing::{signs, Stationmaster, TIMES};
+use telegraph::identity::{Signer, Signers, SHORT};
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
 
-use common::{eventually, Receiver};
+use common::eventually;
+use common::program::*;
 
 const CI: &str = "stationmaster:default:account/ci";
-const ORDER: &str =
-    "ce-specversion: 1.0\r\nce-id: 1\r\nce-source: /shop\r\nce-type: order.made\r\n";
-
-struct Pointsman {
-    child: Child,
-    address: String,
-    log: Arc<Mutex<String>>,
-}
-
-impl Drop for Pointsman {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Pointsman {
-    fn run(config: &PathBuf) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pointsman"))
-            .arg("run")
-            .arg(config)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        let log = Arc::new(Mutex::new(String::new()));
-        let writing = log.clone();
-        std::thread::spawn(move || {
-            for line in stderr.lines().map_while(Result::ok) {
-                *writing.lock().unwrap() += &format!("{line}\n");
-            }
-        });
-        let mut pointsman = Self {
-            child,
-            address: String::new(),
-            log,
-        };
-        pointsman.says("listening on ");
-        let log = pointsman.log.lock().unwrap().clone();
-        let mut lines = log.lines();
-        let address = lines.find_map(|line| line.strip_prefix("listening on "));
-        pointsman.address = address.unwrap().to_string();
-        pointsman
-    }
-
-    /// Waits for this in its output.
-    fn says(&self, text: &str) {
-        eventually(text, || self.log.lock().unwrap().contains(text));
-    }
-
-    /// The whole answer.
-    fn send(&self, line: &str, headers: &str, body: &str) -> String {
-        let mut stream = TcpStream::connect(&self.address).unwrap();
-        let length = body.len();
-        let request = format!(
-            "{line} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {length}\r\n\
-             {headers}\r\n{body}"
-        );
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        answer
-    }
-
-    fn post(&self, headers: &str) -> u16 {
-        self.send("POST /events", headers, "")[9..12]
-            .parse()
-            .unwrap()
-    }
-
-    fn metric(&self, line: &str) {
-        let metrics = self.send("GET /metrics", "", "");
-        assert!(metrics.contains(line), "{line} is not in {metrics}");
-    }
-}
-
-/// A pointsman that sends every `order.*` to `function`, signed, and to `hook`, which is someone else's.
-struct Station {
-    pointsman: Pointsman,
-    stationmaster: Stationmaster,
-    runtime: Runtime,
-    function: Receiver,
-    hook: Receiver,
-    config: PathBuf,
-    yaml: String,
-    _folder: TempDir,
-}
-
-impl Station {
-    fn new(server: &str) -> Self {
-        let runtime = Runtime::new().unwrap();
-        let folder = TempDir::new().unwrap();
-        let storage = folder.path().join("data");
-        // Its times do not matter: pointsman has its own.
-        let stationmaster = Stationmaster::new("pointsman", &storage, folder.path(), TIMES);
-        let stationmaster = runtime.block_on(stationmaster);
-        let (function, hook) = (Receiver::ok(), Receiver::ok());
-        let yaml = format!(
-            "server: {{ listen: '127.0.0.1:0'{server} }}\n\
-             storage: {{ path: '{}' }}\n\
-             stationmaster: {{ url: 'http://{}', public_key: '{}' }}\n\
-             destinations:\n  \
-               function: {{ url: '{}', sign_for: roundhouse }}\n  \
-               hook: {{ url: '{}' }}\n\
-             routes: [{{ match: {{ type: 'order.*' }}, to: [function, hook] }}]\n",
-            storage.display(),
-            stationmaster.address,
-            stationmaster.identity.key.public(),
-            function.url(),
-            hook.url(),
-        );
-        let config = folder.path().join("config.yaml");
-        std::fs::write(&config, &yaml).unwrap();
-        Self {
-            pointsman: Pointsman::run(&config),
-            stationmaster,
-            runtime,
-            function,
-            hook,
-            config,
-            yaml,
-            _folder: folder,
-        }
-    }
-
-    /// `ci` may send events, under these conditions. Returns the header that it sends.
-    fn allow(&mut self, conditions: Value) -> String {
-        let policy = json!({"policy": {"applies_to": "holders", "statements": [
-            {"effect": "allow", "actions": ["pointsman:SendEvent"],
-             "resources": ["pointsman:default:events"], "conditions": conditions}]}});
-        let policy = serde_json::from_value(policy).unwrap();
-        self.stationmaster
-            .set("stationmaster:default:policy/send", &policy);
-        let who = self.stationmaster.identity(CI);
-        let mut ci = signs(&who, &[]);
-        ci.holds = vec!["stationmaster:default:policy/send".parse().unwrap()];
-        self.stationmaster.set(CI, &ci);
-        self.settled();
-        token(&who, CI, "pointsman")
-    }
-
-    fn settled(&self) {
-        self.runtime.block_on(self.stationmaster.settled());
-    }
-}
-
-fn token(who: &Identity, subject: &str, to: &str) -> String {
-    let token = who.token(&subject.parse().unwrap(), &[&component(to).unwrap()], SHORT);
-    format!("Marshalyard-Token: {token}\r\n")
-}
 
 #[test]
 fn only_those_whom_a_policy_lets_may_send() {
-    let mut station = Station::new("");
+    let mut station = Station::new("", "");
     let ci = station.allow(json!({"event.type": ["order.*"], "event.source": ["/shop"]}));
     let pointsman = &station.pointsman;
     assert_eq!(pointsman.post(&format!("{ci}{ORDER}")), 202);
@@ -224,7 +68,7 @@ fn only_those_whom_a_policy_lets_may_send() {
 
 #[test]
 fn a_delivery_says_which_destination_it_is_for() {
-    let mut station = Station::new("");
+    let mut station = Station::new("", "");
     let ci = station.allow(json!({}));
     assert_eq!(station.pointsman.post(&format!("{ci}{ORDER}")), 202);
     eventually("both arrive", || {
@@ -240,7 +84,7 @@ fn a_delivery_says_which_destination_it_is_for() {
         !ci.contains(given.as_str()),
         "the sender's own token was passed on"
     );
-    let key = station._folder.path().join("data/identity.key");
+    let key = station.folder.path().join("data/identity.key");
     let key = telegraph::identity::Key::open(&key).unwrap();
     let signers = Signers::new([Signer {
         name: component("pointsman").unwrap(),
@@ -258,7 +102,7 @@ fn a_delivery_says_which_destination_it_is_for() {
 
 #[test]
 fn the_old_token_works_until_it_is_removed() {
-    let mut station = Station::new(", auth: { bearer_token: old }");
+    let mut station = Station::new(", auth: { bearer_token: old }", "");
     let old = "Authorization: Bearer old\r\n";
     assert_eq!(station.pointsman.post(&format!("{old}{ORDER}")), 202);
     let ci = station.allow(json!({}));
@@ -275,7 +119,7 @@ fn the_old_token_works_until_it_is_removed() {
 
 #[test]
 fn it_goes_on_without_stationmaster() {
-    let mut station = Station::new("");
+    let mut station = Station::new("", "");
     let ci = station.allow(json!({}));
     let send = |pointsman: &Pointsman| pointsman.post(&format!("{ci}{ORDER}"));
     let changed = station.yaml.replace("http://127", "http://localhost:1/127");

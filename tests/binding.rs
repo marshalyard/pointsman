@@ -154,6 +154,7 @@ fn other_cloudevents_formats_are_refused() {
 #[test]
 fn a_stored_record_reads_back_as_written() {
     let record = Record {
+        tenant: "default".into(),
         to: vec!["billing".into(), "audit".into()],
         mode: Mode::Structured,
         attributes: [("type".into(), "order.created".into())].into(),
@@ -162,6 +163,7 @@ fn a_stored_record_reads_back_as_written() {
     };
     assert_eq!(Record::decode(&record.encode()).unwrap(), record);
     let empty = Record {
+        tenant: "default".into(),
         mode: Mode::Binary,
         body: vec![],
         ..record
@@ -172,6 +174,7 @@ fn a_stored_record_reads_back_as_written() {
 #[test]
 fn a_record_that_cannot_be_read_is_an_error() {
     let good = Record {
+        tenant: "default".into(),
         to: vec![],
         mode: Mode::Binary,
         attributes: Default::default(),

@@ -6,10 +6,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::Mode;
+use crate::tenant::DEFAULT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
-    /// Resolved when the event was accepted.
+    /// Whose event it is.
+    pub tenant: String,
+    /// The keys of its destinations, resolved when the event was accepted.
     pub to: Vec<String>,
     pub mode: Mode,
     pub attributes: BTreeMap<String, String>,
@@ -23,11 +26,22 @@ const VERSION: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct Meta<'a> {
+    // Absent for the default tenant, as in records written before there were others.
+    #[serde(default = "default_tenant", skip_serializing_if = "is_default")]
+    tenant: Cow<'a, str>,
     to: Cow<'a, [String]>,
     attributes: Cow<'a, BTreeMap<String, String>>,
     // Absent from records written before this was kept.
     #[serde(default, skip_serializing_if = "no_entries")]
     trace: Cow<'a, BTreeMap<String, String>>,
+}
+
+fn default_tenant() -> Cow<'static, str> {
+    Cow::Borrowed(DEFAULT)
+}
+
+fn is_default(tenant: &str) -> bool {
+    tenant == DEFAULT
 }
 
 fn no_entries(map: &BTreeMap<String, String>) -> bool {
@@ -39,6 +53,7 @@ impl Record {
     /// body as it is.
     pub fn encode(&self) -> Vec<u8> {
         let meta = Meta {
+            tenant: Cow::Borrowed(&self.tenant),
             to: Cow::Borrowed(&self.to),
             attributes: Cow::Borrowed(&self.attributes),
             trace: Cow::Borrowed(&self.trace),
@@ -74,6 +89,7 @@ impl Record {
         let meta: Meta =
             serde_json::from_slice(meta).map_err(|problem| format!("bad record: {problem}"))?;
         Ok(Self {
+            tenant: meta.tenant.into_owned(),
             to: meta.to.into_owned(),
             mode,
             attributes: meta.attributes.into_owned(),

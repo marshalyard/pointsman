@@ -6,6 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
+use crate::tenant::parts;
+
 pub const INGEST: &str = "pointsman_ingest_requests_total";
 pub const DELIVERIES: &str = "pointsman_deliveries_total";
 pub const DEAD_LETTERED: &str = "pointsman_dead_lettered_total";
@@ -16,10 +18,13 @@ pub const RETRIES_PENDING: &str = "pointsman_retries_pending";
 pub const UNREAD: &str = "pointsman_unread_records";
 pub const DISK_USED: &str = "pointsman_disk_used_bytes";
 pub const DISK_LIMIT: &str = "pointsman_disk_limit_bytes";
+pub const LIMITED: &str = "pointsman_limited_total";
+pub const TENANT_DISK: &str = "pointsman_tenant_disk_used_bytes";
+pub const TENANT_WAITING: &str = "pointsman_tenant_waiting_events";
 pub const OLD_TOKEN: &str = "pointsman_old_token_requests_total";
 pub const SPANS: &str = "pointsman_spans_total";
 
-const HELP: [(&str, &str, &str); 12] = [
+const HELP: [(&str, &str, &str); 15] = [
     (
         INGEST,
         "counter",
@@ -55,6 +60,21 @@ const HELP: [(&str, &str, &str); 12] = [
     (DISK_USED, "gauge", "Bytes counted against the disk limit."),
     (DISK_LIMIT, "gauge", "The disk limit in bytes."),
     (
+        LIMITED,
+        "counter",
+        "Events refused because their tenant had reached a limit.",
+    ),
+    (
+        TENANT_DISK,
+        "gauge",
+        "Bytes counted against the disk limit of a tenant.",
+    ),
+    (
+        TENANT_WAITING,
+        "gauge",
+        "Events of a tenant that wait to be delivered or tried again.",
+    ),
+    (
         OLD_TOKEN,
         "counter",
         "Requests let in with the single token. Remove it when this stands still.",
@@ -66,7 +86,7 @@ const HELP: [(&str, &str, &str); 12] = [
     ),
 ];
 
-/// A metric and its labels, such as `destination="a"`.
+/// A metric and its labels, such as `tenant="shop",destination="a"`.
 type Series = (&'static str, String);
 
 #[derive(Default)]
@@ -118,7 +138,13 @@ impl Metrics {
     }
 }
 
-/// The label naming a destination. Names hold nothing that needs escaping.
-pub fn destination(name: &str) -> String {
-    format!("destination=\"{name}\"")
+/// The label naming a tenant. Names hold nothing that needs escaping.
+pub fn tenant(name: &str) -> String {
+    format!("tenant=\"{name}\"")
+}
+
+/// The labels naming a destination, by its key.
+pub fn destination(key: &str) -> String {
+    let (owner, name) = parts(key);
+    format!("{},destination=\"{name}\"", tenant(owner))
 }

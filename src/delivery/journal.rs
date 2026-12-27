@@ -13,6 +13,8 @@ use crate::log::sync_dir;
 
 /// Smaller files are not worth rewriting.
 const COMPACT_ABOVE: u64 = 1 << 20;
+/// Unless nothing in them is waiting, as they count against the disk limit of a tenant.
+const EMPTY_ABOVE: u64 = 1 << 14;
 
 const PUT: u8 = 1;
 const UPDATE: u8 = 2;
@@ -251,7 +253,12 @@ impl Journal {
             .values()
             .map(|entry| HEADER + PREFIX as u64 + entry.length)
             .sum();
-        if self.bytes <= COMPACT_ABOVE || self.bytes <= 2 * (SEGMENT_HEADER + live) {
+        let above = if self.waiting.is_empty() {
+            EMPTY_ABOVE
+        } else {
+            COMPACT_ABOVE
+        };
+        if self.bytes <= above || self.bytes <= 2 * (SEGMENT_HEADER + live) {
             return Ok(());
         }
         let temporary = self.path.with_extension("tmp");

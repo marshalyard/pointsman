@@ -111,3 +111,17 @@ fn space_used_by_finished_events_is_reclaimed() {
     let stays = journal.take_due(900).unwrap().unwrap();
     assert_eq!((stays.attempts, &stays.record[..]), (3, &b"stays"[..]));
 }
+
+#[test]
+fn a_journal_in_which_nothing_waits_is_small() {
+    let dir = TempDir::new().unwrap();
+    let mut journal = Journal::open(&dir.path().join("j")).unwrap();
+    for _ in 0..40 {
+        journal.put(&[7; 1024], 1, 0);
+        journal.commit().unwrap();
+        let taken = journal.take_due(0).unwrap().unwrap();
+        journal.done(taken.id);
+        journal.commit().unwrap();
+        assert!(journal.is_empty() && journal.bytes() < 18 << 10);
+    }
+}

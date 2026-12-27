@@ -183,6 +183,7 @@ fn a_new_disk_limit_applies_at_once() {
     let small = start.replace("max_disk: 1MiB", "max_disk: 2KiB");
     let mut gateway = begin(&small);
     let record = Record {
+        tenant: "default".into(),
         to: vec!["a".into()],
         mode: pointsman::binding::Mode::Binary,
         attributes: Default::default(),

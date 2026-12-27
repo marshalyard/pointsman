@@ -190,7 +190,7 @@ fn headers_timeouts_and_match_names_are_validated() {
 #[test]
 fn a_destination_without_routes_is_allowed() {
     let config = ok("destinations: { a: { url: 'http://a' } }\nroutes: []\n");
-    assert!(config.routes.is_empty());
+    assert!(config.tenants["default"].routes.is_empty());
 }
 
 #[test]

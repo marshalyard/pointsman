@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::log::{sync_dir, Log};
 use crate::metrics;
+use crate::tenant::{file_name, from_file_name, parts, Held};
 use dead::DeadLetters;
 use journal::Journal;
 use send::Sender;
@@ -65,7 +66,9 @@ pub fn start(
 ) -> io::Result<Delivery> {
     let current = config.get();
     let files = Files::new(log.dir())?;
+    log.set_limits(&current.limits());
     check_removed(&current, &log, &files, drop_removed)?;
+    let _ = release(&current, &log);
 
     let (client, trusts_any) = client::http(needs_tls(&current))?;
     let mut stores = Vec::new();
@@ -81,7 +84,7 @@ pub fn start(
     for name in letters {
         if !current.destinations.contains_key(&name) {
             let bytes = DeadLetters::open(files.letters(&name))?.bytes();
-            log.count_other_files(0, bytes);
+            log.count_other_files(parts(&name).0, Held::default(), dead(bytes));
             retired.insert(name, bytes);
         }
     }
@@ -111,7 +114,9 @@ impl Delivery {
     fn spawn(&mut self, name: String, store: Store) {
         // Its files are counted by the worker from here on.
         if let Some(bytes) = self.retired.remove(&name) {
-            self.log.count_other_files(bytes, 0);
+            let tenant = parts(&name).0;
+            self.log
+                .count_other_files(tenant, dead(bytes), Held::default());
         }
         let waiting = Arc::new(AtomicUsize::new(0));
         let worker = Worker::new(
@@ -148,7 +153,8 @@ impl Delivery {
             .filter(|name| !new.destinations.contains_key(*name))
             .cloned()
             .collect();
-        let routed: BTreeSet<&String> = old.routes.iter().flat_map(|route| &route.to).collect();
+        let routes = old.tenants.values().flat_map(|tenant| &tenant.routes);
+        let routed: BTreeSet<&String> = routes.flat_map(|route| &route.to).collect();
         // Records queued before the last reload may still follow older routes.
         let log = self.log.clone();
         tokio::task::spawn_blocking(move || log.flush())
@@ -181,6 +187,7 @@ impl Delivery {
             added.push((name.clone(), store.map_err(|error| error.to_string())?));
         }
         self.log.set_max_disk(new.storage.max_disk);
+        self.log.set_limits(&new.limits());
         self.config.replace(new);
         for name in removed {
             let running = self
@@ -240,13 +247,38 @@ fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
         .collect()
 }
 
+/// Tells the log how far each tenant's destinations are, and returns how far all are.
+fn release(config: &Config, log: &Log) -> u64 {
+    // Read first: a tenant without destinations has nothing before this that waits.
+    let next = log.next_offset();
+    let mut all = None;
+    let mut each: BTreeMap<&str, u64> = config
+        .tenants
+        .keys()
+        .map(|name| (name.as_str(), next))
+        .collect();
+    for key in config.destinations.keys() {
+        let cursor = log.cursor(key).unwrap_or(0);
+        all = Some(all.map_or(cursor, |least: u64| least.min(cursor)));
+        let least = each.entry(parts(key).0).or_insert(next);
+        *least = cursor.min(*least);
+    }
+    for (tenant, offset) in each {
+        log.passed(tenant, offset);
+    }
+    all.unwrap_or(0)
+}
+
+/// What is left of a destination that is no longer configured.
+fn dead(bytes: u64) -> Held {
+    Held { bytes, events: 0 }
+}
+
 async fn prune(config: Arc<Live<Config>>, log: Arc<Log>) {
     loop {
         tokio::time::sleep(PRUNE_EVERY).await;
         let current = config.get();
-        let cursors = current.destinations.keys();
-        let keep = cursors.map(|name| log.cursor(name).unwrap_or(0)).min();
-        let (pruning, keep) = (log.clone(), keep.unwrap_or(0));
+        let (pruning, keep) = (log.clone(), release(&current, &log));
         let pruned = tokio::task::spawn_blocking(move || pruning.prune(keep)).await;
         if let Ok(Err(problem)) = pruned {
             eprintln!("warning: cannot delete old segments: {problem}");
@@ -272,11 +304,11 @@ impl Files {
     }
 
     fn journal(&self, name: &str) -> std::path::PathBuf {
-        self.retry.join(format!("{name}.journal"))
+        self.retry.join(format!("{}.journal", file_name(name)))
     }
 
     fn letters(&self, name: &str) -> std::path::PathBuf {
-        self.dead.join(format!("{name}.jsonl"))
+        self.dead.join(format!("{}.jsonl", file_name(name)))
     }
 
     fn store(&self, name: &str) -> io::Result<Store> {
@@ -287,13 +319,13 @@ impl Files {
     }
 }
 
-/// The names of the files in `dir` that end in `suffix`, without it.
+/// The keys of the destinations with files in `dir` that end in `suffix`.
 fn names_in(dir: &Path, suffix: &str) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
         if let Some(name) = name.to_str().and_then(|n| n.strip_suffix(suffix)) {
-            names.push(name.to_string());
+            names.push(from_file_name(name));
         }
     }
     Ok(names)
@@ -319,6 +351,7 @@ fn check_removed(config: &Config, log: &Log, files: &Files, drop: bool) -> io::R
     let mut reader = log.reader(0);
     while let Some((offset, bytes)) = reader.next_record()? {
         let record = decode(&bytes)?;
+        log.count_stored(&record.tenant, offset, &bytes);
         for name in &record.to {
             if known(name) || offset < log.cursor(name).unwrap_or(0) {
                 continue;
