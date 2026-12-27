@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use pointsman::binding::Mode;
 use pointsman::config::{load, Config};
-use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::record::Record;
 use pointsman::server::{connection_limit, open_files_in, Server};
+use telegraph::live::Live;
 use tempfile::TempDir;
 
 struct Running {

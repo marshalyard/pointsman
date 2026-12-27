@@ -548,15 +548,11 @@ dependencies = [
  "http-body-util",
  "httpdate",
  "hyper",
- "hyper-rustls",
- "hyper-util",
  "percent-encoding",
  "rcgen",
- "rustls",
- "rustls-native-certs",
  "serde",
- "serde-saphyr",
  "serde_json",
+ "telegraph",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -882,6 +878,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "telegraph"
+version = "0.0.0"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.1.0#c03f62560a6611f1d6a96610b52fca22ca81fd09"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pointsman::config::load;
-use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::server::Server;
+use telegraph::live::Live;
 
 const RUN: Duration = Duration::from_secs(3);
 

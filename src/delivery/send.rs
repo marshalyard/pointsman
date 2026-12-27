@@ -2,24 +2,18 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::io;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use telegraph::client::{describe, Http};
 
 use crate::binding::Mode;
 use crate::config::{Destination, Retry};
 use crate::record::Record;
-
-pub(crate) type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// What the HTTP binding says to encode in a header value: anything outside printable ASCII,
 /// besides space, `"` and `%`.
@@ -40,41 +34,6 @@ pub(super) enum Outcome {
     },
     /// Will not succeed however often it is tried.
     Rejected { reason: String, status: Option<u16> },
-}
-
-/// The client, and whether it has any certificates to trust. `needs_tls` makes having none an
-/// error.
-pub(crate) fn client(needs_tls: bool) -> io::Result<(HttpClient, bool)> {
-    // The system's certificates, so that an internal authority is trusted.
-    let found = rustls_native_certs::load_native_certs();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(found.certs);
-    let trusts_any = !roots.is_empty();
-    if needs_tls && !trusts_any {
-        let problem = format!("no trusted certificates found: {:?}", found.errors);
-        return Err(io::Error::other(problem));
-    }
-    // Deprecated by rustls for lacking post-quantum key exchange. Its replacement, aws-lc-rs,
-    // is a large C library; worth revisiting.
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut connector = HttpConnector::new();
-    connector.enforce_http(false);
-    connector.set_nodelay(true);
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(connector);
-    let client = Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(connector);
-    Ok((client, trusts_any))
 }
 
 /// The request for an event, in the content mode it arrived in.
@@ -116,7 +75,7 @@ fn request(destination: &Destination, record: Record) -> Result<Request<Full<Byt
     Ok(request)
 }
 
-pub(super) async fn send(client: &HttpClient, to: &Destination, record: Record) -> Outcome {
+pub(super) async fn send(client: &Http, to: &Destination, record: Record) -> Outcome {
     let request = match request(to, record) {
         Ok(request) => request,
         Err(reason) => {
@@ -164,17 +123,6 @@ pub(super) async fn send(client: &HttpClient, to: &Destination, record: Record) 
             status: answered,
         }
     }
-}
-
-/// An error with its causes, which say what actually went wrong.
-pub(crate) fn describe(problem: &dyn std::error::Error) -> String {
-    let mut text = problem.to_string();
-    let mut cause = problem.source();
-    while let Some(next) = cause {
-        text = format!("{text}: {next}");
-        cause = next.source();
-    }
-    text
 }
 
 /// Seconds, or a date to wait until.

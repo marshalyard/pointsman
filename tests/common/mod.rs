@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use pointsman::binding::Mode;
 use pointsman::config::load;
 use pointsman::delivery;
-use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::record::Record;
+use telegraph::live::Live;
 
 // A receiver that records what it gets and answers as told.
 

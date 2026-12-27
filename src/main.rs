@@ -4,16 +4,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::signal::unix::{signal, Signal, SignalKind};
+use telegraph::live::Live;
+use telegraph::process::{self, Reload};
+use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
 use pointsman::config::Config;
 use pointsman::delivery::{self, Delivery};
-use pointsman::live::Live;
 use pointsman::log::{Log, Options};
 use pointsman::metrics;
 use pointsman::server::Server;
-use pointsman::trace::Tracer;
 
 const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
 
@@ -39,8 +39,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// How long stopping may take before what is unfinished is left for the next start.
-const GRACE: Duration = Duration::from_secs(25);
 /// How often a watched config file is looked at. A change is applied once it reads the same
 /// twice, so that a file is not loaded half written.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -97,7 +95,8 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         let log = Arc::new(log);
         // Tracing is read once: a reload that changes it is refused.
         if let Some(tracing) = config.get().tracing.clone() {
-            let tracer = Tracer::start(&tracing).map_err(|error| error.to_string())?;
+            let tracer = Tracer::start("pointsman", env!("CARGO_PKG_VERSION"), &tracing)
+                .map_err(|error| error.to_string())?;
             log.set_tracer(tracer);
         }
         // Bound first, so that nothing is delivered if the address is taken.
@@ -107,12 +106,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed)
             .map_err(|error| error.to_string())?;
         // Installed before saying we are listening; until then a signal ends the process.
-        let install = |kind| signal(kind).map_err(|error| error.to_string());
-        let hang_up = install(SignalKind::hangup())?;
-        let mut end = End {
-            terminate: install(SignalKind::terminate())?,
-            interrupt: install(SignalKind::interrupt())?,
-        };
+        let (hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
         for result in ["applied", "refused"] {
             let labels = format!("result=\"{result}\"");
             log.metrics().add(metrics::RELOADS, &labels, 0);
@@ -148,35 +142,14 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         eprintln!("stopping");
         let _ = stop_server.send(());
         let finish = async {
-            let stopped = tokio::join!(server, delivery.shutdown());
+            let _ = tokio::join!(server, delivery.shutdown());
             // After the last spans have ended.
             log.tracer().flush().await;
-            stopped
         };
-        tokio::select! {
-            _ = finish => {}
-            () = tokio::time::sleep(GRACE) => {
-                eprintln!("warning: still busy; unfinished deliveries will be sent again");
-            }
-            () = end.asked() => eprintln!("stopping at once"),
-        }
+        end.finish(finish, "unfinished deliveries will be sent again")
+            .await;
         Ok(())
     })
-}
-
-/// The signals that ask the process to stop.
-struct End {
-    terminate: Signal,
-    interrupt: Signal,
-}
-
-impl End {
-    async fn asked(&mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {}
-            _ = self.interrupt.recv() => {}
-        }
-    }
 }
 
 /// Reloads on `SIGHUP`, and when the file changes if `server.watch_config` is set. Never returns.
@@ -186,13 +159,13 @@ async fn reload_when_asked(
     config: &Live<Config>,
     log: &Log,
     delivery: &mut Delivery,
-    mut hang_up: Signal,
+    mut hang_up: Reload,
 ) {
     let mut tick = tokio::time::interval(WATCH_EVERY);
     let mut changed: Option<String> = None;
     loop {
         let text = tokio::select! {
-            Some(()) = hang_up.recv() => read(path),
+            () = hang_up.asked() => read(path),
             _ = tick.tick() => {
                 if !config.get().server.watch_config {
                     continue;

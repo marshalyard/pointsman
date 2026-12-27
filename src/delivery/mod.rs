@@ -16,16 +16,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use telegraph::client::{self, Http};
+use telegraph::live::Live;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::live::Live;
 use crate::log::{sync_dir, Log};
 use crate::metrics;
 use dead::DeadLetters;
 use journal::Journal;
-use send::HttpClient;
 use worker::{decode, Store, Worker};
 
 /// How often log segments every destination has passed are deleted.
@@ -37,7 +37,7 @@ pub struct Delivery {
     config: Arc<Live<Config>>,
     log: Arc<Log>,
     files: Files,
-    client: HttpClient,
+    client: Http,
     trusts_any: bool,
     workers: BTreeMap<String, Running>,
     /// Bytes counted against the disk limit for destinations that are not configured.
@@ -60,7 +60,7 @@ pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io
     let files = Files::new(log.dir())?;
     check_removed(&current, &log, &files, drop_removed)?;
 
-    let (client, trusts_any) = send::client(needs_tls(&current))?;
+    let (client, trusts_any) = client::http(needs_tls(&current))?;
     let mut stores = Vec::new();
     for name in current.destinations.keys() {
         stores.push((name.clone(), files.store(name)?));

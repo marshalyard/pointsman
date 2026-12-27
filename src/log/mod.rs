@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
 use crate::metrics::Metrics;
-use crate::trace::Tracer;
+use telegraph::trace::Tracer;
 
 pub use segment::Reader;
 

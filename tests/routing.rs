@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use pointsman::event::Attributes;
-use pointsman::live::Live;
 use pointsman::route::{destinations, Pattern, Route};
+use telegraph::live::Live;
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs

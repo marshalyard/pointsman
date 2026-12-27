@@ -1,34 +1,26 @@
 //! The HTTP server that accepts events.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::header::{
-    ALLOW, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE,
-};
-use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http::header::{ALLOW, AUTHORIZATION, WWW_AUTHENTICATE};
+use http::{HeaderMap, Method, Request, StatusCode};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use telegraph::live::Live;
+use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
+use telegraph::trace::{Active, Context, Kind};
+use tokio::net::TcpListener;
 
 use crate::binding;
 use crate::config::Config;
-use crate::live::Live;
 use crate::log::{AppendError, Log};
 use crate::metrics;
 use crate::record::Record;
 use crate::route;
-use crate::trace::{Active, Context, Kind};
 
 /// Where events are posted.
 const PATH: &str = "/events";
@@ -39,9 +31,6 @@ const MAX_CONNECTIONS: usize = 4096;
 const OTHER_FILES: u64 = 64;
 /// Held for each destination besides the connections that deliver to it.
 const FILES_PER_DESTINATION: u64 = 8;
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds the request line and headers.
-const MAX_HEAD: usize = 64 * 1024;
 
 pub struct Server {
     /// How long a client may take to send a body.
@@ -90,90 +79,20 @@ impl Server {
     /// Accepts connections until `stop` completes, then returns once the requests already in
     /// progress have been answered.
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
-        let free = Arc::new(Semaphore::new(self.max_connections));
-        let (stopping, stopped) = watch::channel(false);
-        let mut stop = std::pin::pin!(stop);
-        loop {
-            let accepted = async {
-                let permit = free.clone().acquire_owned().await;
-                (permit, self.listener.accept().await)
-            };
-            let (permit, accepted) = tokio::select! {
-                accepted = accepted => accepted,
-                () = &mut stop => break,
-            };
-            match accepted {
-                Ok((stream, _)) => {
-                    let state = self.state.clone();
-                    let connection = serve(stream, state, self.body_timeout, stopped.clone());
-                    tokio::spawn(async move {
-                        connection.await;
-                        drop(permit);
-                    });
-                }
-                // Such as running out of file descriptors, which may pass.
-                Err(problem) => {
-                    eprintln!("warning: cannot accept a connection: {problem}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        // Closed first, so that new clients are refused rather than left waiting.
-        drop(self.listener);
-        let _ = stopping.send(true);
-        let all = u32::try_from(self.max_connections).expect("a small number");
-        let _ = free.acquire_many(all).await;
+        let (state, body_timeout) = (self.state, self.body_timeout);
+        serve(self.listener, self.max_connections, stop, move |request| {
+            respond(state.clone(), body_timeout, request)
+        })
+        .await;
     }
 }
 
-async fn serve(
-    stream: TcpStream,
-    state: State,
-    body_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
-) {
-    let service = service_fn(move |request| {
-        let state = state.clone();
-        async move { Ok::<_, Infallible>(respond(state, body_timeout, request).await) }
-    });
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_TIMEOUT)
-        .max_buf_size(MAX_HEAD);
-    let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
-    // An error here is the client going away or not speaking HTTP.
-    tokio::select! {
-        _ = connection.as_mut() => {}
-        _ = stopping.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
-        }
+async fn respond(state: State, body_timeout: Duration, request: Request<Incoming>) -> Reply {
+    let metrics = || state.log.metrics().render(gauges(&state));
+    if let Some(answer) = operate(&request, || readiness(&state), metrics) {
+        return answer;
     }
-}
-
-async fn respond(
-    state: State,
-    body_timeout: Duration,
-    request: Request<Incoming>,
-) -> Response<Full<Bytes>> {
-    let path = request.uri().path();
-    if matches!(path, "/healthz" | "/readyz" | "/metrics") {
-        if request.method() != Method::GET {
-            let response = answer(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
-            return with(response, ALLOW, "GET");
-        }
-        return match path {
-            "/healthz" => answer(StatusCode::OK, "ok"),
-            "/readyz" => readiness(&state),
-            _ => {
-                let text = state.log.metrics().render(gauges(&state));
-                let response = answer(StatusCode::OK, &text);
-                with(response, CONTENT_TYPE, "text/plain; version=0.0.4")
-            }
-        };
-    }
-    let posting = path == PATH;
+    let posting = request.uri().path() == PATH;
     let log = state.log.clone();
     // A request that fails still gets its span.
     let mut span = None;
@@ -193,10 +112,8 @@ async fn respond(
         log.metrics().add(metrics::INGEST, &status, 1);
         if let Some(mut span) = span {
             span.number("http.response.status_code", i64::from(code));
-            if response.status() != StatusCode::ACCEPTED {
-                span.fail(format!("answered {code}"));
-            }
-            span.end();
+            let accepted = response.status() == StatusCode::ACCEPTED;
+            span.end((!accepted).then(|| format!("answered {code}")));
         }
     }
     response
@@ -233,12 +150,12 @@ pub fn connection_limit(open_files: Option<u64>, config: &Config) -> usize {
 }
 
 /// Not ready when there may be no room for the next event.
-fn readiness(state: &State) -> Response<Full<Bytes>> {
+fn readiness(state: &State) -> Result<(), String> {
     let largest = state.config.get().server.max_event_size;
     if state.log.used_bytes().saturating_add(largest) > state.log.max_disk() {
-        return answer(StatusCode::SERVICE_UNAVAILABLE, "the disk limit is reached");
+        return Err("the disk limit is reached".into());
     }
-    answer(StatusCode::OK, "ok")
+    Ok(())
 }
 
 fn gauges(state: &State) -> Vec<(&'static str, String, u64)> {
@@ -264,7 +181,7 @@ async fn handle(
     body_timeout: Duration,
     request: Request<Incoming>,
     span: &mut Option<Active>,
-) -> Response<Full<Bytes>> {
+) -> Reply {
     if request.uri().path() != PATH {
         return answer(StatusCode::NOT_FOUND, "post events to /events");
     }
@@ -282,26 +199,10 @@ async fn handle(
         }
     }
 
-    let limit = config.server.max_event_size;
-    let too_large = || {
-        let response = answer(StatusCode::PAYLOAD_TOO_LARGE, "the event is too large");
-        with(response, CONNECTION, "close")
-    };
-    let declared = head.headers.get(CONTENT_LENGTH);
-    let declared = declared.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > limit) {
-        return too_large();
-    }
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let body = Limited::new(body, limit).collect();
-    let body = match tokio::time::timeout(body_timeout, body).await {
-        Ok(Ok(body)) => body.to_bytes().to_vec(),
-        Ok(Err(problem)) if problem.is::<LengthLimitError>() => return too_large(),
-        Ok(Err(_)) => return answer(StatusCode::BAD_REQUEST, "the body could not be read"),
-        Err(_) => {
-            let response = answer(StatusCode::REQUEST_TIMEOUT, "the body took too long");
-            return with(response, CONNECTION, "close");
-        }
+    let limit = usize::try_from(config.server.max_event_size).unwrap_or(usize::MAX);
+    let body = match read(body, limit, body_timeout).await {
+        Ok(body) => body.to_vec(),
+        Err(refusal) => return refusal,
     };
 
     let mut trace: BTreeMap<String, String> = ["traceparent", "tracestate"]
@@ -377,27 +278,5 @@ fn carries(headers: &HeaderMap, token: &str) -> bool {
     let Some((scheme, given)) = value.and_then(|v| v.split_once(' ')) else {
         return false;
     };
-    // Every byte is compared, so timing does not show how much of a guess was right.
-    let differences = given
-        .bytes()
-        .zip(token.bytes())
-        .fold(0, |all, (a, b)| all | (a ^ b));
-    scheme.eq_ignore_ascii_case("bearer") && given.len() == token.len() && differences == 0
-}
-
-fn answer(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::copy_from_slice(text.as_bytes())));
-    *response.status_mut() = status;
-    response
-}
-
-fn with(
-    mut response: Response<Full<Bytes>>,
-    name: HeaderName,
-    value: &'static str,
-) -> Response<Full<Bytes>> {
-    response
-        .headers_mut()
-        .insert(name, http::HeaderValue::from_static(value));
-    response
+    scheme.eq_ignore_ascii_case("bearer") && same_token(given.as_bytes(), token)
 }

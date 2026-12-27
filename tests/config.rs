@@ -128,7 +128,7 @@ routes:
     );
     for expected in [
         "bad name",
-        "ftp",
+        "bad name.url",
         "b.url",
         "b.concurrency",
         "b.timeout",
@@ -255,10 +255,7 @@ fn headers_that_frame_the_request_cannot_be_set() {
         let url = "url: 'http://billing:8000/events'";
         let text = MINIMAL.replace(url, &format!("{url}, headers: {{ {header}: '1' }}"));
         let problems = errors(&text);
-        assert!(
-            problems.contains("set by pointsman"),
-            "{header}: {problems}"
-        );
+        assert!(problems.contains("cannot be set"), "{header}: {problems}");
     }
 }
 

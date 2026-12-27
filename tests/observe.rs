@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use pointsman::trace::Context;
+use telegraph::trace::Context;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

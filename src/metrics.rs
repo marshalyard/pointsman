@@ -1,8 +1,9 @@
 //! Counts of what has happened, served in the Prometheus text format.
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use telegraph::metrics::Text;
 
 pub const INGEST: &str = "pointsman_ingest_requests_total";
 pub const DELIVERIES: &str = "pointsman_deliveries_total";
@@ -84,22 +85,18 @@ impl Metrics {
         for (name, labels, value) in gauges {
             all.insert((name, labels), value);
         }
-        let mut text = String::new();
+        let mut text = Text::default();
         for (name, kind, help) in HELP {
             let mut series = all.iter().filter(|((n, _), _)| *n == name).peekable();
             if series.peek().is_none() {
                 continue;
             }
-            let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            text.head(name, kind, help);
             for ((_, labels), value) in series {
-                let _ = if labels.is_empty() {
-                    writeln!(text, "{name} {value}")
-                } else {
-                    writeln!(text, "{name}{{{labels}}} {value}")
-                };
+                text.sample(name, labels, value);
             }
         }
-        text
+        text.finish()
     }
 
     fn series(&self) -> MutexGuard<'_, BTreeMap<Series, u64>> {

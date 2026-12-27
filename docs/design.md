@@ -199,7 +199,8 @@ changes: the headers are stored and sent as they came.
 | `POST /events` | server | the request, until the answer, including the `fsync` | `http.response.status_code`, `cloudevents.event.id`, `cloudevents.event.type` |
 | `deliver <destination>` | client | one attempt | `pointsman.destination`, `pointsman.attempt`, `http.response.status_code` when there was an answer |
 
-A request that is refused, or has no matching route, still gets its span, with an error status.
+A request that is refused, has no matching route, or is abandoned by its client still gets its
+span, with an error status.
 A failed attempt has an error status with the reason. Every attempt is its own span, so retries
 appear as siblings under the ingest span.
 

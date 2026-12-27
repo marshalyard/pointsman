@@ -6,19 +6,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use telegraph::client::Http;
+use telegraph::live::Live;
+use telegraph::trace::{self, Context, Kind};
 use tokio::sync::watch;
 use tokio::task::{spawn_blocking, JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
 
 use super::dead::DeadLetters;
 use super::journal::Journal;
-use super::send::{self, HttpClient, Outcome};
+use super::send::{self, Outcome};
 use crate::config::{Config, Destination, OnFailure};
-use crate::live::Live;
 use crate::log::{Log, Reader};
 use crate::metrics;
 use crate::record::Record;
-use crate::trace::{self, Context, Kind};
 
 /// How often the cursor is saved. Events finished since then are sent again after a crash.
 const TICK: Duration = Duration::from_millis(200);
@@ -68,7 +69,7 @@ pub(super) struct Worker {
     name: String,
     config: Arc<Live<Config>>,
     log: Arc<Log>,
-    client: HttpClient,
+    client: Http,
     /// `None` only while its files are being written on another thread.
     store: Option<Store>,
     reader: Reader,
@@ -111,7 +112,7 @@ impl Worker {
         name: String,
         config: Arc<Live<Config>>,
         log: Arc<Log>,
-        client: HttpClient,
+        client: Http,
         store: Store,
         waiting: Arc<AtomicUsize>,
         stopping: watch::Receiver<bool>,
@@ -295,10 +296,7 @@ impl Worker {
                 if let Some(status) = status {
                     span.number("http.response.status_code", i64::from(status));
                 }
-                if let Some(problem) = problem {
-                    span.fail(problem);
-                }
-                span.end();
+                span.end(problem);
             }
             Attempt {
                 source,
