@@ -173,7 +173,7 @@ pub fn try_start(yaml: &str, drop_removed: bool) -> std::io::Result<Gateway> {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let delivery = {
         let _inside = runtime.enter();
-        delivery::start(Arc::new(Live::new(config)), log.clone(), drop_removed)?
+        delivery::start(Arc::new(Live::new(config)), log.clone(), drop_removed, None)?
     };
     Ok(Gateway {
         runtime,

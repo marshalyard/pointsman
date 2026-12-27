@@ -10,13 +10,17 @@ use std::time::Duration;
 use http::header::{ALLOW, AUTHORIZATION, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, StatusCode};
 use hyper::body::Incoming;
+use telegraph::access::Ask;
+use telegraph::guard::Guard;
+use telegraph::identity::Name;
 use telegraph::live::Live;
 use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
-use telegraph::trace::{Active, Context, Kind};
+use telegraph::trace::{self, Active, Context, Kind};
 use tokio::net::TcpListener;
 
 use crate::binding;
 use crate::config::Config;
+use crate::event::Attributes;
 use crate::log::{AppendError, Log};
 use crate::metrics;
 use crate::record::Record;
@@ -24,6 +28,8 @@ use crate::route;
 
 /// Where events are posted.
 const PATH: &str = "/events";
+/// What a policy calls that.
+const EVENTS: &str = "pointsman:default:events";
 /// The most connections served at once. Further ones wait to be accepted.
 const MAX_CONNECTIONS: usize = 4096;
 /// Files held for things that are not connections: the log and what reads it, retry journals,
@@ -44,10 +50,20 @@ pub struct Server {
 struct State {
     config: Arc<Live<Config>>,
     log: Arc<Log>,
+    guard: Option<Arc<Guard>>,
 }
 
 impl Server {
-    pub async fn bind(config: Arc<Live<Config>>, log: Arc<Log>) -> io::Result<Self> {
+    /// `guard` decides who may send events. Without it, only the token in the config does.
+    pub async fn bind(
+        config: Arc<Live<Config>>,
+        log: Arc<Log>,
+        guard: Option<Guard>,
+    ) -> io::Result<Self> {
+        if guard.is_some() {
+            log.metrics().add(metrics::OLD_TOKEN, "", 0);
+        }
+        let guard = guard.map(Arc::new);
         let current = config.get();
         let listener = TcpListener::bind(current.server.listen).await?;
         let max_connections = connection_limit(open_file_limit(), &current);
@@ -56,7 +72,7 @@ impl Server {
             body_timeout: Duration::from_secs(30),
             max_connections,
             listener,
-            state: State { config, log },
+            state: State { config, log, guard },
         })
     }
 
@@ -88,7 +104,12 @@ impl Server {
 }
 
 async fn respond(state: State, body_timeout: Duration, request: Request<Incoming>) -> Reply {
-    let metrics = || state.log.metrics().render(gauges(&state));
+    let metrics = || {
+        state
+            .log
+            .metrics()
+            .render(gauges(&state), state.guard.as_deref())
+    };
     if let Some(answer) = operate(&request, || readiness(&state), metrics) {
         return answer;
     }
@@ -191,13 +212,14 @@ async fn handle(
     }
     // Held while the request is read, so that a reload does not change its limits half way.
     let config = state.config.get();
-    let (head, body) = request.into_parts();
-    if let Some(token) = &config.server.bearer_token {
-        if !carries(&head.headers, token) {
-            let response = answer(StatusCode::UNAUTHORIZED, "a valid bearer token is needed");
-            return with(response, WWW_AUTHENTICATE, "Bearer");
+    let (mut head, body) = request.into_parts();
+    let sender = match sender(&state, &config, &mut head.headers) {
+        Ok(sender) => sender,
+        Err(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
+            return with(refusal, WWW_AUTHENTICATE, "Bearer");
         }
-    }
+        Err(refusal) => return refusal,
+    };
 
     let limit = usize::try_from(config.server.max_event_size).unwrap_or(usize::MAX);
     let body = match read(body, limit, body_timeout).await {
@@ -235,6 +257,13 @@ async fn handle(
             }
         }
     }
+    if let Some((guard, sender)) = sender {
+        let parent = trace.get("traceparent");
+        let id = parent.and_then(|parent| trace::trace_id(parent));
+        if let Err(refusal) = permitted(guard, &sender, &event.attributes, id.as_deref()) {
+            return refusal;
+        }
+    }
     // Routed by the config of this moment, which stays current until the record is queued: a
     // reload that has replaced it can then count on no more records following the old routes.
     let queued = state.config.with(|config| {
@@ -270,6 +299,49 @@ async fn handle(
             answer(StatusCode::SERVICE_UNAVAILABLE, &problem.to_string())
         }
     }
+}
+
+/// Who sends a request, if stationmaster has to say whether they may, or the answer that refuses it.
+fn sender<'a>(
+    state: &'a State,
+    config: &Config,
+    headers: &mut HeaderMap,
+) -> Result<Option<(&'a Guard, Name)>, Reply> {
+    let token = config.server.bearer_token.as_ref();
+    match (&state.guard, token.map(|token| carries(headers, token))) {
+        (None, Some(false)) => Err(answer(
+            StatusCode::UNAUTHORIZED,
+            "a valid bearer token is needed",
+        )),
+        (None, _) => Ok(None),
+        // Senders can move to their own keys one by one.
+        (Some(_), Some(true)) => {
+            state.log.metrics().add(metrics::OLD_TOKEN, "", 1);
+            Ok(None)
+        }
+        (Some(guard), _) => Ok(Some((guard, guard.caller(headers, true)?))),
+    }
+}
+
+/// Whether `sender` may send this event. The facts are those that it is stored and routed with.
+fn permitted(
+    guard: &Guard,
+    sender: &Name,
+    event: &Attributes,
+    trace: Option<&str>,
+) -> Result<(), Reply> {
+    let events = EVENTS.parse::<Name>();
+    let events = events.map_err(|problem| answer(StatusCode::INTERNAL_SERVER_ERROR, &problem))?;
+    let facts = [("event.type", "type"), ("event.source", "source")];
+    let facts = facts.map(|(fact, name)| Some((fact, event.all().get(name)?.as_str())));
+    let facts: Vec<(&str, &str)> = facts.into_iter().flatten().collect();
+    let ask = Ask {
+        caller: sender,
+        action: "pointsman:SendEvent",
+        resource: &events,
+        facts: &facts,
+    };
+    guard.allow(&ask, trace)
 }
 
 /// Whether the request holds `Authorization: Bearer <token>`.

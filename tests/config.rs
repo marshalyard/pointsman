@@ -354,3 +354,32 @@ fn tracing_settings_are_validated() {
     ));
     assert!(!text.contains("hunter2"), "{text}");
 }
+
+#[test]
+fn only_what_goes_to_roundhouse_is_signed() {
+    let key = "ab".repeat(32);
+    let station = format!("stationmaster: {{ url: 'http://station:8060', public_key: {key} }}\n");
+    let to = |settings: &str| {
+        MINIMAL.replace(
+            "'http://billing:8000/events'",
+            &format!("'http://billing:8000/events'{settings}"),
+        )
+    };
+    let config = ok(&format!("{station}{}", to(", sign_for: roundhouse")));
+    let signed = config.destinations["billing"].signed.as_ref().unwrap();
+    assert_eq!(
+        (signed.caller.as_str(), signed.audience.as_str()),
+        (
+            "pointsman:default:destination/billing",
+            "stationmaster::component/roundhouse"
+        )
+    );
+    let plain = ok(&format!("{station}{MINIMAL}"));
+    assert!(plain.destinations["billing"].signed.is_none() && plain.stationmaster.is_some());
+    assert!(ok(MINIMAL).stationmaster.is_none());
+
+    let alone = errors(&to(", sign_for: roundhouse"));
+    assert!(alone.contains("destinations.billing.sign_for: needs the `stationmaster` section"));
+    let other = errors(&format!("{station}{}", to(", sign_for: billing")));
+    assert!(other.contains("destinations.billing.sign_for: can only be `roundhouse`"));
+}

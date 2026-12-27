@@ -4,6 +4,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use telegraph::connection::Times;
+use telegraph::guard::Guard;
 use telegraph::live::Live;
 use telegraph::process::{self, Reload};
 use telegraph::trace::Tracer;
@@ -99,11 +101,21 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             log.set_tracer(tracer);
         }
+        let guard = match &config.get().stationmaster {
+            Some(settings) => {
+                let opened = Guard::open("pointsman", settings, log.dir(), Times::default()).await;
+                let (guard, follow) = opened.map_err(|error| error.to_string())?;
+                tokio::spawn(follow);
+                Some(guard)
+            }
+            None => None,
+        };
+        let own = guard.as_ref().map(|guard| guard.identity().clone());
         // Bound first, so that nothing is delivered if the address is taken.
-        let server = Server::bind(config.clone(), log.clone())
+        let server = Server::bind(config.clone(), log.clone(), guard)
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
-        let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed)
+        let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed, own.clone())
             .map_err(|error| error.to_string())?;
         // Installed before saying we are listening; until then a signal ends the process.
         let (hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
@@ -113,6 +125,12 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         }
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
+        if let Some(own) = own {
+            eprintln!("{} has the public key {}", own.name, own.key.public());
+            if config.get().server.bearer_token.is_some() {
+                eprintln!("warning: the single token still lets anyone in who has it");
+            }
+        }
         if let Some(limit) = pointsman::server::open_file_limit() {
             if server.max_connections() < 4096 {
                 eprintln!(

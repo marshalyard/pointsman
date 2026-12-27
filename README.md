@@ -81,6 +81,40 @@ routes:
     to: [billing]
 ```
 
+## Who may send
+
+Without `stationmaster` in the config, anyone who can reach pointsman can send events. A token in
+`server.auth` limits that to those who have it.
+
+With it, [stationmaster](https://github.com/marshalyard/stationmaster) decides about each sender:
+
+1. Set `stationmaster.url`, and `stationmaster.public_key` to the key that stationmaster prints when
+   it starts.
+2. Start pointsman. It prints `stationmaster::component/pointsman has the public key …`.
+3. Register that key with `stationmaster apply`, as a
+   [`Component`](https://github.com/marshalyard/stationmaster#connecting-a-component).
+4. Give senders a policy that allows `pointsman:SendEvent` on `pointsman:default:events`. It can have
+   the conditions `event.type` and `event.source`.
+
+A sender signs a token with its own key and sends it as `Marshalyard-Token`, or as
+`Authorization: Bearer`. It is not stored or passed on. The answer is `401` if the token is missing or not
+valid, `403` if no policy allows the event, and `503` if the sender should try again, such as before the
+first permissions have arrived.
+
+**Calling functions.** Set `sign_for: roundhouse` on a destination that is a function in
+[roundhouse](https://github.com/marshalyard/roundhouse). Each delivery then says which destination it is
+for, and needs no policy and no shared token. Never set it for an address outside your installation:
+whoever receives the token can call your functions for a minute.
+
+- **It goes on while stationmaster is down,** with its copy of the permissions, which has no age limit
+  unless you set `max_age`.
+- **To move over step by step,** keep `server.auth`. The old token still lets anyone in who has it. Remove
+  it once `pointsman_old_token_requests_total` stands still.
+- `storage.path` now also holds pointsman's private key, `identity.key`. If it is lost, register the new
+  one.
+- A change of `stationmaster` needs a restart.
+- Everything belongs to the tenant `default` for now.
+
 ## Tracing
 
 Off unless `tracing.endpoint` names an OpenTelemetry collector that takes OTLP over HTTP with JSON

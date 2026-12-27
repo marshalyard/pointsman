@@ -62,7 +62,7 @@ fn reject(gateway: &Gateway, dir: &Path, ids: std::ops::Range<usize>) {
 }
 
 fn discarded(gateway: &Gateway) -> usize {
-    let text = gateway.log.metrics().render(Vec::new());
+    let text = gateway.log.metrics().render(Vec::new(), None);
     let name = "pointsman_dead_letters_discarded_total{destination=\"a\"} ";
     let line = text.lines().find_map(|line| line.strip_prefix(name));
     line.map_or(0, |value| value.parse().unwrap())

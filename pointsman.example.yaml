@@ -14,6 +14,12 @@ defaults:                    # per destination, overridable
   retry: { max_attempts: 25, backoff: 500ms, max_backoff: 5m }
   on_failure: dead_letter    # or: drop
   # dead_letter_max_size: 100MiB  # per destination; the oldest letters are discarded
+# Off unless set. Then stationmaster's policies decide who may send events, and pointsman can sign.
+# stationmaster:
+#   url: http://localhost:8060
+#   public_key: "3f9a..."     # 64 hexadecimal digits; stationmaster prints it when it starts
+#   name: pointsman-2         # default pointsman; needed if there are several
+#   max_age: 24h              # default no limit; refuse everyone if the permissions are older
 # Off unless an endpoint is set. Spans go to an OpenTelemetry collector as OTLP over HTTP, as JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
@@ -25,6 +31,8 @@ destinations:
     url: https://audit.internal/events
     concurrency: 4
     headers: { Authorization: "Bearer ${AUDIT_TOKEN}" }
+  # A function in roundhouse. Signing needs the `stationmaster` section.
+  # resize: { url: "http://roundhouse:8090/functions/resize", sign_for: roundhouse }
 routes:
   - match: { type: "order.*", source: "/shop" }
     to: [billing, audit]

@@ -42,7 +42,7 @@ routes:
     let config = Arc::new(Live::new(config));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut server = runtime
-        .block_on(Server::bind(config.clone(), log.clone()))
+        .block_on(Server::bind(config.clone(), log.clone(), None))
         .unwrap();
     server.body_timeout = Duration::from_millis(300);
     let address = server.local_addr().unwrap();

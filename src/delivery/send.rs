@@ -10,6 +10,7 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use telegraph::client::{describe, Http};
+use telegraph::identity::{Identity, HEADER, SHORT};
 
 use crate::binding::Mode;
 use crate::config::{Destination, Retry};
@@ -22,6 +23,14 @@ const ENCODED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'%');
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 /// How much of a response is read to keep its connection usable.
 const MAX_RESPONSE: usize = 64 * 1024;
+
+/// What all deliveries are sent with.
+#[derive(Clone)]
+pub(super) struct Sender {
+    pub client: Http,
+    /// Signs for destinations that ask for it.
+    pub own: Option<Identity>,
+}
 
 pub(super) enum Outcome {
     /// With the status answered.
@@ -37,7 +46,11 @@ pub(super) enum Outcome {
 }
 
 /// The request for an event, in the content mode it arrived in.
-fn request(destination: &Destination, record: Record) -> Result<Request<Full<Bytes>>, String> {
+fn request(
+    destination: &Destination,
+    record: Record,
+    own: Option<&Identity>,
+) -> Result<Request<Full<Bytes>>, String> {
     let value = |name: &str, value: &str| {
         HeaderValue::from_str(value).map_err(|_| format!("`{name}` cannot be sent in a header"))
     };
@@ -68,6 +81,11 @@ fn request(destination: &Destination, record: Record) -> Result<Request<Full<Byt
         let header = HeaderName::try_from(name).map_err(|_| format!("bad header `{name}`"))?;
         headers.insert(header, value(name, text)?);
     }
+    // Made for each attempt, as it is only valid for a minute.
+    if let (Some(signed), Some(own)) = (&destination.signed, own) {
+        let token = own.token(&signed.caller, &[&signed.audience], SHORT);
+        headers.insert(HEADER, value("the token", &token)?);
+    }
     let mut request = Request::new(Full::new(Bytes::from(record.body)));
     *request.method_mut() = Method::POST;
     *request.uri_mut() = destination.url.clone();
@@ -75,8 +93,8 @@ fn request(destination: &Destination, record: Record) -> Result<Request<Full<Byt
     Ok(request)
 }
 
-pub(super) async fn send(client: &Http, to: &Destination, record: Record) -> Outcome {
-    let request = match request(to, record) {
+pub(super) async fn send(sender: &Sender, to: &Destination, record: Record) -> Outcome {
+    let request = match request(to, record, sender.own.as_ref()) {
         Ok(request) => request,
         Err(reason) => {
             return Outcome::Rejected {
@@ -90,7 +108,7 @@ pub(super) async fn send(client: &Http, to: &Destination, record: Record) -> Out
         retry_after: None,
         status: None,
     };
-    let response = match tokio::time::timeout(to.timeout, client.request(request)).await {
+    let response = match tokio::time::timeout(to.timeout, sender.client.request(request)).await {
         Err(_) => return failed("timed out".into()),
         Ok(Err(problem)) => return failed(describe(&problem)),
         Ok(Ok(response)) => response,

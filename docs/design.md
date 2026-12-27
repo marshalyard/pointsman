@@ -32,10 +32,11 @@ never interpreted, and is stored as received.
 |---|---|
 | `202` | stored |
 | `400` / `401` / `413` | invalid / bad token / too large |
+| `403` | no policy lets the sender send this event |
 | `404` / `405` / `408` | other path / not `POST` / body not sent within 30 s |
 | `422` | no route matched |
 | `429` | ingest queue full |
-| `503` | disk limit reached or shutting down |
+| `503` | disk limit reached, shutting down, or no usable permissions yet |
 
 ## Routing
 
@@ -43,6 +44,19 @@ never interpreted, and is stored as received.
 - An event goes to every destination of every matching route, once each.
 - A `fallback` route applies only when nothing else matches.
 - Destinations are resolved at ingest, so config changes don't reroute accepted events.
+
+## Permissions
+
+With a `stationmaster` section, a sender signs a token with its own key, and a policy has to allow
+`pointsman:SendEvent`. The [design](https://marshalyard.github.io/docs/design/stationmaster.html) covers how.
+
+- The sender is checked before the body is read. Whether it may send is decided after, with the `type` and
+  `source` that the event is stored and routed with, and before any route is looked up.
+- Decisions use a copy of the policies, so nothing waits for stationmaster.
+- A destination with `sign_for: roundhouse` gets a new token for each attempt, valid for 60 seconds. Its
+  caller is `pointsman:default:destination/<name>`. This is a choice for each destination, because whoever
+  receives the token could use it on roundhouse.
+- The older single token is still accepted while it is configured, and counted.
 
 ## Storage
 
@@ -137,7 +151,7 @@ once it has read the same for a second.
 - The new file passes the same validation as `check`, then replaces the old one atomically. If
   it is invalid, the old config stays and the problem is logged, and counted in `/metrics` once
   that exists. Nothing is ever partly applied.
-- `server.listen` and `storage`, except `max_disk`, need a restart. A reload that changes them is
+- `server.listen`, `stationmaster` and `storage`, except `max_disk`, need a restart. A reload that changes them is
   rejected.
 - A request is checked against the config it arrived under, and routed by the one current when
   it is stored. Deliveries in progress finish on the old config.
@@ -236,6 +250,11 @@ user. It runs without root. The binary is 7.2 MB, the image 16 MB unpacked, and 
 uses 2.3 MiB of memory (`x86_64`, version 0.2.2). CI builds and tests it on `x86_64` and
 `aarch64`, and each release pulls the published image and tests it the same way, on both. Its
 throughput is measured below, and is lower than a glibc build's at low concurrency.
+
+Checking permissions needs Cedar, which makes the binary 13.8 MB when built as before. With full link-time
+optimisation and without symbols it is 8.2 MB. It uses 10 MB of memory when idle, or 7 MB without a `stationmaster` section. A checked event
+takes about 0.17 ms of CPU time, and 0.04 ms without. These are for an `x86_64` Mac; Linux and ARM are not
+measured yet.
 
 **Targets:** binary under 10 MB and idle memory under 20 MB, and 10,000
 durable 1 KiB events/s on one SSD.

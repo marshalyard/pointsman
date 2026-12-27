@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use telegraph::client::Http;
 use telegraph::live::Live;
 use telegraph::trace::{self, Context, Kind};
 use tokio::sync::watch;
@@ -15,7 +14,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::dead::DeadLetters;
 use super::journal::Journal;
-use super::send::{self, Outcome};
+use super::send::{self, Outcome, Sender};
 use crate::config::{Config, Destination, OnFailure};
 use crate::log::{Log, Reader};
 use crate::metrics;
@@ -69,7 +68,7 @@ pub(super) struct Worker {
     name: String,
     config: Arc<Live<Config>>,
     log: Arc<Log>,
-    client: Http,
+    sender: Sender,
     /// `None` only while its files are being written on another thread.
     store: Option<Store>,
     reader: Reader,
@@ -112,7 +111,7 @@ impl Worker {
         name: String,
         config: Arc<Live<Config>>,
         log: Arc<Log>,
-        client: Http,
+        sender: Sender,
         store: Store,
         waiting: Arc<AtomicUsize>,
         stopping: watch::Receiver<bool>,
@@ -140,7 +139,7 @@ impl Worker {
             name,
             config,
             log,
-            client,
+            sender,
             store: Some(store),
             unsettled: BTreeSet::new(),
             saved,
@@ -284,9 +283,9 @@ impl Worker {
             span.text("pointsman.destination", self.name.as_str());
             span.number("pointsman.attempt", i64::from(number));
         }
-        let (client, destination) = (self.client.clone(), destination.clone());
+        let (sender, destination) = (self.sender.clone(), destination.clone());
         self.in_flight.spawn(async move {
-            let outcome = send::send(&client, &destination, event).await;
+            let outcome = send::send(&sender, &destination, event).await;
             if let Some(mut span) = span {
                 let (status, problem) = match &outcome {
                     Outcome::Delivered(status) => (Some(*status), None),

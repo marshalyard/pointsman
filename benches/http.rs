@@ -33,7 +33,7 @@ fn run(clients: usize) {
     let log = Arc::new(Log::open(Options::new(&config.storage)).expect("open"));
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let server = runtime
-        .block_on(Server::bind(Arc::new(Live::new(config)), log))
+        .block_on(Server::bind(Arc::new(Live::new(config)), log, None))
         .expect("bind");
     let address = server.local_addr().expect("address");
     runtime.spawn(server.run());

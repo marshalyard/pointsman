@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::client::{self, Http};
+use telegraph::client;
+use telegraph::identity::Identity;
 use telegraph::live::Live;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -26,6 +27,7 @@ use crate::log::{sync_dir, Log};
 use crate::metrics;
 use dead::DeadLetters;
 use journal::Journal;
+use send::Sender;
 use worker::{decode, Store, Worker};
 
 /// How often log segments every destination has passed are deleted.
@@ -37,7 +39,7 @@ pub struct Delivery {
     config: Arc<Live<Config>>,
     log: Arc<Log>,
     files: Files,
-    client: Http,
+    sender: Sender,
     trusts_any: bool,
     workers: BTreeMap<String, Running>,
     /// Bytes counted against the disk limit for destinations that are not configured.
@@ -54,8 +56,13 @@ struct Running {
 /// Starts one task for each destination. Must be called within a Tokio runtime.
 ///
 /// Fails, changing nothing, if a destination that still has events is missing from the config,
-/// unless `drop_removed` says to dead-letter them.
-pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io::Result<Delivery> {
+/// unless `drop_removed` says to dead-letter them. `own` signs for destinations that ask for it.
+pub fn start(
+    config: Arc<Live<Config>>,
+    log: Arc<Log>,
+    drop_removed: bool,
+    own: Option<Identity>,
+) -> io::Result<Delivery> {
     let current = config.get();
     let files = Files::new(log.dir())?;
     check_removed(&current, &log, &files, drop_removed)?;
@@ -82,7 +89,7 @@ pub fn start(config: Arc<Live<Config>>, log: Arc<Log>, drop_removed: bool) -> io
         config: config.clone(),
         log: log.clone(),
         files,
-        client,
+        sender: Sender { client, own },
         trusts_any,
         workers: BTreeMap::new(),
         retired,
@@ -111,7 +118,7 @@ impl Delivery {
             name.clone(),
             self.config.clone(),
             self.log.clone(),
-            self.client.clone(),
+            self.sender.clone(),
             store,
             waiting.clone(),
             self.stopping.subscribe(),
@@ -223,6 +230,7 @@ fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
             "storage.group_commit_wait",
             old.storage.group_commit_wait != new.storage.group_commit_wait,
         ),
+        ("stationmaster", old.stationmaster != new.stationmaster),
         ("tracing", old.tracing != new.tracing),
     ];
     changed

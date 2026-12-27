@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
 pub const INGEST: &str = "pointsman_ingest_requests_total";
@@ -15,9 +16,10 @@ pub const RETRIES_PENDING: &str = "pointsman_retries_pending";
 pub const UNREAD: &str = "pointsman_unread_records";
 pub const DISK_USED: &str = "pointsman_disk_used_bytes";
 pub const DISK_LIMIT: &str = "pointsman_disk_limit_bytes";
+pub const OLD_TOKEN: &str = "pointsman_old_token_requests_total";
 pub const SPANS: &str = "pointsman_spans_total";
 
-const HELP: [(&str, &str, &str); 11] = [
+const HELP: [(&str, &str, &str); 12] = [
     (
         INGEST,
         "counter",
@@ -53,6 +55,11 @@ const HELP: [(&str, &str, &str); 11] = [
     (DISK_USED, "gauge", "Bytes counted against the disk limit."),
     (DISK_LIMIT, "gauge", "The disk limit in bytes."),
     (
+        OLD_TOKEN,
+        "counter",
+        "Requests let in with the single token. Remove it when this stands still.",
+    ),
+    (
         SPANS,
         "counter",
         "Spans of sampled traces, by whether they reached the collector or were dropped.",
@@ -80,7 +87,11 @@ impl Metrics {
     }
 
     /// Everything counted, with `gauges` that are only worked out when asked for.
-    pub fn render(&self, gauges: Vec<(&'static str, String, u64)>) -> String {
+    pub fn render(
+        &self,
+        gauges: Vec<(&'static str, String, u64)>,
+        guard: Option<&Guard>,
+    ) -> String {
         let mut all = self.series().clone();
         for (name, labels, value) in gauges {
             all.insert((name, labels), value);
@@ -95,6 +106,9 @@ impl Metrics {
             for ((_, labels), value) in series {
                 text.sample(name, labels, value);
             }
+        }
+        if let Some(guard) = guard {
+            guard.metrics("pointsman", &mut text);
         }
         text.finish()
     }

@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, size, Check, TracingFile};
+use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
+use telegraph::guard;
+use telegraph::identity::Name;
 
 use crate::route::{Pattern, Route};
 
@@ -16,6 +18,8 @@ pub struct Config {
     pub storage: Storage,
     pub destinations: BTreeMap<String, Destination>,
     pub routes: Vec<Route>,
+    /// Whom to ask who may send events. Without it, anyone with the token may, if one is set.
+    pub stationmaster: Option<guard::Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
 }
@@ -53,6 +57,17 @@ pub struct Destination {
     /// The most bytes its dead letters may take. The oldest are discarded to stay under it.
     pub dead_letter_max_size: Option<u64>,
     pub headers: BTreeMap<String, String>,
+    /// Absent unless what it receives is signed.
+    pub signed: Option<Signed>,
+}
+
+/// What the token of a delivery says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed {
+    /// The destination, as a caller.
+    pub caller: Name,
+    /// The only component that accepts it.
+    pub audience: Name,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +95,7 @@ struct File {
     storage: StorageFile,
     #[serde(default)]
     defaults: Overrides,
+    stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
     destinations: BTreeMap<String, DestinationFile>,
@@ -122,7 +138,7 @@ struct Overrides {
     dead_letter_max_size: Option<String>,
 }
 
-// `Overrides` again plus `url` and `headers`: serde cannot combine `flatten` with
+// `Overrides` again plus what only one destination has: serde cannot combine `flatten` with
 // `deny_unknown_fields`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +152,7 @@ struct DestinationFile {
     dead_letter_max_size: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    sign_for: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -166,6 +183,8 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
 
     let server = server(&mut check, file.server);
     let storage = storage(&mut check, file.storage);
+    let connected = file.stationmaster.is_some();
+    let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
 
     let builtin = Settings {
@@ -208,6 +227,10 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         .destinations
         .into_iter()
         .filter_map(|(name, raw)| {
+            if raw.sign_for.is_some() && !connected {
+                let problem = "needs the `stationmaster` section";
+                check.fail(&format!("destinations.{name}.sign_for"), problem);
+            }
             let destination = destination(&mut check, &name, raw, defaults, smallest_limit)?;
             Some((name, destination))
         })
@@ -235,6 +258,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         storage,
         destinations,
         routes,
+        stationmaster,
         tracing,
     })
 }
@@ -374,6 +398,9 @@ fn destination(
     };
     let settings = settings(check, &at, overrides, defaults, smallest_limit);
     let headers = check.headers(&at, raw.headers);
+    let signed = raw
+        .sign_for
+        .and_then(|component| signed(check, &at, name, &component));
     let url = check.url(&format!("{at}.url"), &raw.url)?;
     Some(Destination {
         url,
@@ -383,7 +410,23 @@ fn destination(
         on_failure: settings.on_failure,
         dead_letter_max_size: settings.dead_letter_max_size,
         headers,
+        signed,
     })
+}
+
+fn signed(check: &mut Check, at: &str, name: &str, component: &str) -> Option<Signed> {
+    let field = format!("{at}.sign_for");
+    // Anyone else could use the token to call the functions.
+    if component != "roundhouse" {
+        check.fail(&field, "can only be `roundhouse`");
+        return None;
+    }
+    let caller = format!("pointsman:default:destination/{name}").parse();
+    let signed = caller.and_then(|caller| {
+        let audience = guard::component(component)?;
+        Ok(Signed { caller, audience })
+    });
+    signed.map_err(|problem| check.fail(&field, &problem)).ok()
 }
 
 fn route(check: &mut Check, index: usize, raw: RouteFile) -> Route {
