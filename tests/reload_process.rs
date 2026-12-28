@@ -116,10 +116,10 @@ fn hang_up_reloads_a_valid_config_and_keeps_the_old_one_otherwise() {
     pointsman.says("reloaded the config");
     assert!(pointsman.accepts("two") && !pointsman.accepts("one"));
 
-    std::fs::write(&pointsman.config, "destinations: {}\nroutes: []\n").unwrap();
+    std::fs::write(&pointsman.config, "").unwrap();
     pointsman.hang_up();
     pointsman.says("reload refused");
-    pointsman.says("at least one destination");
+    pointsman.says("destinations: is missing");
     assert!(pointsman.accepts("two"));
 }
 

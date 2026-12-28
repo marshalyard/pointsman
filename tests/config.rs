@@ -157,7 +157,11 @@ fn other_invalid_values_are_rejected() {
         let message = errors(&format!("{MINIMAL}{extra}\n"));
         assert!(message.contains(expected), "{extra}: {message}");
     }
-    assert!(errors("destinations: {}\nroutes: []\n").contains("destination"));
+    for text in ["{}", "", "destinations:\nroutes:\n"] {
+        let message = errors(text);
+        assert!(message.contains("destinations: is missing"), "{message}");
+        assert!(message.contains("routes: is missing"), "{message}");
+    }
 }
 
 #[test]

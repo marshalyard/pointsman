@@ -56,7 +56,12 @@ fn check_accepts_a_valid_file() {
 
 #[test]
 fn check_reports_an_invalid_file() {
-    let out = check("bad.yaml", "destinations: {}\nroutes: []\n");
+    let out = check("empty.yaml", "destinations: {}\nroutes: []\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ok: 0 destinations, 0 routes\n"
+    );
+    let out = check("bad.yaml", "routes: []\n");
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("destination"));
 }
@@ -107,7 +112,7 @@ fn run_serves_events_at_the_configured_address() {
 #[test]
 fn run_refuses_an_invalid_config() {
     let path = std::env::temp_dir().join(format!("pointsman-run-bad-{}", std::process::id()));
-    std::fs::write(&path, "destinations: {}\nroutes: []\n").unwrap();
+    std::fs::write(&path, "routes: []\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pointsman"))
         .arg("run")
         .arg(path)

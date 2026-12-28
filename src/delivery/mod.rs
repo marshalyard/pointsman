@@ -251,7 +251,7 @@ fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
 fn release(config: &Config, log: &Log) -> u64 {
     // Read first: a tenant without destinations has nothing before this that waits.
     let next = log.next_offset();
-    let mut all = None;
+    let mut all: Option<u64> = None;
     let mut each: BTreeMap<&str, u64> = config
         .tenants
         .keys()
@@ -259,14 +259,15 @@ fn release(config: &Config, log: &Log) -> u64 {
         .collect();
     for key in config.destinations.keys() {
         let cursor = log.cursor(key).unwrap_or(0);
-        all = Some(all.map_or(cursor, |least: u64| least.min(cursor)));
+        all = Some(all.map_or(cursor, |least| least.min(cursor)));
         let least = each.entry(parts(key).0).or_insert(next);
         *least = cursor.min(*least);
     }
     for (tenant, offset) in each {
         log.passed(tenant, offset);
     }
-    all.unwrap_or(0)
+    // Without destinations nothing waits, so nothing has to be kept.
+    all.unwrap_or(next)
 }
 
 /// What is left of a destination that is no longer configured.

@@ -62,7 +62,8 @@ The full proposal is in [docs/design.md](docs/design.md).
 
 **Change the config without restarting:** send `SIGHUP`, or set `server.watch_config: true` to
 apply changes to the file as they are saved. A config that is invalid or would strand events is
-refused, and the old one stays.
+refused, and the old one stays. To start before there is anything to deliver to, write `destinations: {}` and
+`routes: []`; leaving them out is an error, so that a file emptied by accident changes nothing.
 
 **Watch it:** `/healthz`, `/readyz` and Prometheus `/metrics` are served next to `/events`,
 without a token, so limit who can reach that address. `SIGTERM` stops it cleanly.

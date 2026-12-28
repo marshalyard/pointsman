@@ -158,8 +158,9 @@ pub const FAST: &str = "retry: { max_attempts: 50, backoff: 10ms, max_backoff: 5
 /// `destinations` are (name, extra settings in YAML, url).
 pub fn yaml(dir: &Path, max_disk: &str, destinations: &[(&str, &str, String)]) -> String {
     let mut yaml = format!(
-        "storage: {{ path: '{}', max_disk: {max_disk} }}\ndestinations:\n",
-        dir.display()
+        "storage: {{ path: '{}', max_disk: {max_disk} }}\ndestinations:{}\n",
+        dir.display(),
+        if destinations.is_empty() { " {}" } else { "" },
     );
     for (name, settings, url) in destinations {
         yaml += &format!("  {name}: {{ url: '{url}', {settings} }}\n");

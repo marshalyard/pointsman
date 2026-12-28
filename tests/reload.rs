@@ -198,3 +198,35 @@ fn a_new_disk_limit_applies_at_once() {
     gateway.reload(&small).unwrap();
     assert_eq!(store(&gateway), Err(AppendError::Full));
 }
+
+#[test]
+fn every_destination_can_go_and_come_back() {
+    let receiver = Receiver::ok();
+    let dir = TempDir::new().unwrap();
+    let none = config(dir.path(), &[], &[]);
+    let one = config(dir.path(), &[("a", "", receiver.url())], &["a"]);
+    let mut gateway = begin(&none);
+    gateway.reload(&one).unwrap();
+    gateway.send(&["a"], "x");
+    eventually("delivered", || receiver.requests().len() == 1);
+    settle();
+    // First the route, and only then what it named.
+    let unused = config(dir.path(), &[("a", "", receiver.url())], &[]);
+    gateway.reload(&unused).unwrap();
+    gateway.reload(&none).unwrap();
+    gateway.reload(&one).unwrap();
+    gateway.send(&["a"], "y");
+    eventually("delivered again", || receiver.requests().len() == 2);
+}
+
+#[test]
+fn without_destinations_the_log_is_not_kept() {
+    let dir = TempDir::new().unwrap();
+    let gateway = begin(&config(dir.path(), &[], &[]));
+    // Named by records from before they were removed. The first segment alone holds few of them.
+    for n in 0..40 {
+        gateway.send(&["b"], &n.to_string());
+    }
+    let segments = || std::fs::read_dir(dir.path().join("log")).unwrap().count();
+    eventually("old segments deleted", || segments() == 1);
+}

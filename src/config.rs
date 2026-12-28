@@ -250,8 +250,17 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     );
 
     let alone = file.tenants.is_empty();
-    if alone && file.routes.is_none() {
-        check.fail("routes", "is missing");
+    if alone {
+        // None at all is fine, but not by accident: a reload would remove them all.
+        if file.destinations.is_none() {
+            check.fail(
+                "destinations",
+                "is missing; `destinations: {}` means none yet",
+            );
+        }
+        if file.routes.is_none() {
+            check.fail("routes", "is missing; `routes: []` means none yet");
+        }
     }
     if !alone && !connected {
         // Anyone could say that they are any of them.
@@ -277,9 +286,6 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             routes: raw.routes,
             limits: raw.limits,
         });
-    }
-    if all.iter().all(|owned| owned.destinations.is_empty()) {
-        check.fail("destinations", "at least one destination is needed");
     }
     let mut destinations = BTreeMap::new();
     let mut tenants = BTreeMap::new();
