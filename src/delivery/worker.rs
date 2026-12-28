@@ -112,9 +112,21 @@ fn stopping(problem: &io::Error) -> bool {
     join.is_some_and(JoinError::is_cancelled)
 }
 
+/// In milliseconds, rounded down.
 pub(super) fn now() -> u64 {
+    u64::try_from(since_epoch().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The time, as [`now`] tells it, at which `wait` from here has passed in full. Rounded up, or a
+/// retry could come up to 1 ms sooner than asked for.
+fn due_after(wait: Duration) -> u64 {
+    let due = since_epoch().saturating_add(wait);
+    u64::try_from(due.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+fn since_epoch() -> Duration {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    u64::try_from(since.unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
+    since.unwrap_or_default()
 }
 
 impl Worker {
@@ -414,7 +426,7 @@ impl Worker {
             match retry_after {
                 Some(asked) if number < destination.retry.max_attempts => {
                     let wait = send::wait(destination.retry, number, asked);
-                    let due = now().saturating_add(wait.as_millis() as u64);
+                    let due = due_after(wait);
                     match source {
                         Source::Log(_) => store.journal.put(&record, number, due),
                         Source::Journal(id) => store.journal.update(id, number, due),
@@ -530,4 +542,18 @@ fn trace_of(record: &[u8]) -> String {
 
 pub(super) fn decode(record: &[u8]) -> io::Result<Record> {
     Record::decode(record).map_err(|problem| io::Error::new(io::ErrorKind::InvalidData, problem))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_due_before_its_wait_has_passed() {
+        let wait = Duration::from_millis(5);
+        for _ in 0..1000 {
+            let asked = since_epoch();
+            assert!(Duration::from_millis(due_after(wait)) >= asked + wait);
+        }
+    }
 }
