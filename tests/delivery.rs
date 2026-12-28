@@ -291,12 +291,14 @@ fn a_destination_with_waiting_events_cannot_silently_disappear() {
         .iter()
         .map(|l| l["attributes"]["id"].as_str().unwrap())
         .collect();
+    // One may be there twice, if it was stopped between saving a retry and saving how far it was.
     ids.sort();
+    ids.dedup();
     assert_eq!(ids, ["shared", "waiting"]);
     assert!(letters[0]["reason"].as_str().unwrap().contains("removed"));
     // Nothing is left to complain about.
     try_start(&config, false).unwrap().stop();
-    assert_eq!(dead(dir.path(), "gone").len(), 2);
+    assert_eq!(dead(dir.path(), "gone").len(), letters.len());
 }
 
 #[test]

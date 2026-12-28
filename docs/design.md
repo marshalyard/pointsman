@@ -339,14 +339,20 @@ close the gap, and is not done: it would be a new dependency.
 **Not measured:** `aarch64`, including a Raspberry Pi, and power loss. A drive that does not honour
 a flush would make every figure here too high.
 
-**Open files.** Up to 4,096 connections are served at once, and fewer when the limit on open
-files leaves no room (Linux only; read from `/proc/self/limits`). It keeps 64 files for the log
-and the rest of the process, and for each destination its `concurrency` and 8 more, and gives the
-rest to connections. Running out of files would stop the log or a delivery, which stops the
-process, so further connections wait in the operating system's queue instead. A container often
-starts with a limit of 1,024; pointsman says at start when the limit has lowered the number. The
-destinations and their concurrency are counted at start, so after a reload that adds many, raise
-the limit.
+**Open files.** Running out of files would stop the log or a delivery, which stops the process. So what
+the limit allows is shared at the start (Linux only; read from `/proc/self/limits`):
+
+- 64 files are for the log and the rest of the process.
+- A destination needs its `concurrency` and 8 more. Together they get at least half of what is left, so that
+  a reload can add some.
+- Connections get the rest: 4,096 at most, and at least 16. Further ones wait in the operating system's
+  queue. pointsman says at the start when the limit has lowered the number.
+
+Destinations that do not fit are refused, with the reason: at the start, by `check`, and by a reload. The
+number of connections cannot change while it runs, so a reload may be refused although the same config fits
+after a restart; the reason says so. There is no fixed number of destinations, as it depends on their
+`concurrency`. With a limit of 1,024 and the default of 32, 23 fit at the start, and a reload can go up to 12 if
+there were fewer.
 
 A burst of new connections can overflow the listen queue, which the operating system caps
 (`somaxconn`, 128 by default on macOS).

@@ -15,6 +15,7 @@ use pointsman::config::Config;
 use pointsman::delivery::{self, Delivery};
 use pointsman::log::{Log, Options};
 use pointsman::metrics;
+use pointsman::room::{open_file_limit, Room, MAX_CONNECTIONS};
 use pointsman::server::Server;
 
 const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
@@ -61,6 +62,11 @@ fn load(path: &str) -> Result<Config, String> {
 fn check(path: &str) -> ExitCode {
     match load(path) {
         Ok(config) => {
+            // The limit here may differ from the one where it will run, which cannot be known.
+            if let Err(problem) = Room::new(open_file_limit(), &config) {
+                eprintln!("{path}:\n{problem}");
+                return ExitCode::FAILURE;
+            }
             let count =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
             println!(
@@ -93,6 +99,8 @@ fn run(path: &str, drop_removed: bool) -> ExitCode {
 fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
     let text = read(path)?;
     let config = parse(path, &text)?;
+    let limit = open_file_limit();
+    let room = Room::new(limit, &config).map_err(|problem| format!("{path}:\n{problem}"))?;
     let log = Log::open(Options::new(&config.storage)).map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
@@ -115,9 +123,10 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         };
         let own = guard.as_ref().map(|guard| guard.identity().clone());
         // Bound first, so that nothing is delivered if the address is taken.
-        let server = Server::bind(config.clone(), log.clone(), guard)
+        let mut server = Server::bind(config.clone(), log.clone(), guard)
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
+        server.max_connections = room.connections;
         let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed, own.clone())
             .map_err(|error| error.to_string())?;
         // Installed before saying we are listening; until then a signal ends the process.
@@ -134,12 +143,12 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 eprintln!("warning: the single token still lets anyone in who has it");
             }
         }
-        if let Some(limit) = pointsman::server::open_file_limit() {
-            if server.max_connections() < 4096 {
+        if let Some(limit) = limit {
+            if room.connections < MAX_CONNECTIONS {
                 eprintln!(
                     "warning: the limit on open files is {limit}, so at most {} connections are \
                      served at once; raise it to serve more",
-                    server.max_connections()
+                    room.connections
                 );
             }
         }
@@ -156,7 +165,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         }));
 
         tokio::select! {
-            () = reload_when_asked(path, text, &config, &log, &mut delivery, hang_up) => {}
+            () = reload_when_asked(path, text, room, &config, &log, &mut delivery, hang_up) => {}
             () = end.asked() => {}
         }
 
@@ -177,6 +186,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
 async fn reload_when_asked(
     path: &str,
     mut applied: String,
+    room: Room,
     config: &Live<Config>,
     log: &Log,
     delivery: &mut Delivery,
@@ -210,7 +220,10 @@ async fn reload_when_asked(
                 // Remembered even if refused, so that the refusal is reported once.
                 applied = text;
                 match parse(path, &applied) {
-                    Ok(new) => delivery.reload(new).await,
+                    Ok(new) => match room.check(&new) {
+                        Ok(()) => delivery.reload(new).await,
+                        Err(problem) => Err(problem),
+                    },
                     Err(problem) => Err(problem),
                 }
             }

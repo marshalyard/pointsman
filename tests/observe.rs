@@ -678,6 +678,7 @@ fn post_keeping_open(stream: &mut TcpStream) -> Result<u16, std::io::Error> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "the limit is only read on Linux")]
 fn running_out_of_open_files_does_not_stop_it() {
     let receiver = Receiver::ok();
     let dir = TempDir::new().unwrap();
@@ -688,13 +689,15 @@ fn running_out_of_open_files_does_not_stop_it() {
         ", max_disk: 256KiB",
         ", concurrency: 4",
     );
-    let pointsman = Pointsman::run_with_open_files(path, 256);
+    let pointsman = Pointsman::run_with_open_files(path, 128);
     let mut busy = TcpStream::connect(&pointsman.address).unwrap();
     busy.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     assert_eq!(post_keeping_open(&mut busy).unwrap(), 202);
-    // As many idle connections as the limit has files for, which the server may not all accept.
-    let idle: Vec<TcpStream> = (0..240)
+    // More than the limit has files for, so the server may not accept them all. The others have to fit
+    // where connections wait to be accepted, 128 on most systems: connecting would take seconds
+    // otherwise, and the busy connection would be closed for being silent.
+    let idle: Vec<TcpStream> = (0..140)
         .map(|_| {
             TcpStream::connect(&pointsman.address).unwrap_or_else(|problem| {
                 panic!("{problem}; it wrote:\n{}", pointsman.stderr.lock().unwrap())

@@ -7,6 +7,7 @@ pub mod event;
 pub mod log;
 pub mod metrics;
 pub mod record;
+pub mod room;
 pub mod route;
 pub mod server;
 pub mod tenant;

@@ -24,23 +24,18 @@ use crate::event::Attributes;
 use crate::log::{AppendError, Log};
 use crate::metrics;
 use crate::record::Record;
+use crate::room::MAX_CONNECTIONS;
 use crate::route;
 use crate::tenant::{split_path, Limit, DEFAULT};
 
 /// Where events are posted, after the tenant that they are for.
 const PATH: &str = "/events";
-/// The most connections served at once. Further ones wait to be accepted.
-const MAX_CONNECTIONS: usize = 4096;
-/// Files held for things that are not connections: the log and what reads it, retry journals,
-/// dead letters, the lock, the standard streams and what the runtime keeps open.
-const OTHER_FILES: u64 = 64;
-/// Held for each destination besides the connections that deliver to it.
-const FILES_PER_DESTINATION: u64 = 8;
 
 pub struct Server {
     /// How long a client may take to send a body.
     pub body_timeout: Duration,
-    max_connections: usize,
+    /// How many connections are served at once.
+    pub max_connections: usize,
     listener: TcpListener,
     state: State,
 }
@@ -65,21 +60,13 @@ impl Server {
         let guard = guard.map(Arc::new);
         let current = config.get();
         let listener = TcpListener::bind(current.server.listen).await?;
-        let max_connections = connection_limit(open_file_limit(), &current);
         drop(current);
         Ok(Self {
             body_timeout: Duration::from_secs(30),
-            max_connections,
+            max_connections: MAX_CONNECTIONS,
             listener,
             state: State { config, log, guard },
         })
-    }
-
-    /// How many connections are served at once. Fewer than the most when the limit on open files
-    /// leaves no room for more: running out of files would stop the log or a delivery, which
-    /// stops the process.
-    pub fn max_connections(&self) -> usize {
-        self.max_connections
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -156,36 +143,6 @@ async fn respond(state: State, body_timeout: Duration, request: Request<Incoming
         }
     }
     response
-}
-
-/// How many files this process may have open, if it is known and limited. Only read on Linux.
-pub fn open_file_limit() -> Option<u64> {
-    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
-    open_files_in(&limits)
-}
-
-/// The soft limit on open files in the text of `/proc/self/limits`; `None` if there is none.
-pub fn open_files_in(limits: &str) -> Option<u64> {
-    let line = limits
-        .lines()
-        .find(|line| line.starts_with("Max open files"))?;
-    // "Max open files  <soft>  <hard>  files"
-    line.split_whitespace().nth(3)?.parse().ok()
-}
-
-/// How many connections to serve with `open_files` available: what is left after the files the
-/// rest of the process needs, and at least a few so that it can answer at all.
-pub fn connection_limit(open_files: Option<u64>, config: &Config) -> usize {
-    let Some(open_files) = open_files else {
-        return MAX_CONNECTIONS;
-    };
-    let destinations = config.destinations.values();
-    let reserved = destinations
-        .map(|d| u64::from(d.concurrency) + FILES_PER_DESTINATION)
-        .sum::<u64>()
-        + OTHER_FILES;
-    let room = usize::try_from(open_files.saturating_sub(reserved)).unwrap_or(usize::MAX);
-    room.clamp(16, MAX_CONNECTIONS)
 }
 
 /// Not ready when there may be no room for the next event.

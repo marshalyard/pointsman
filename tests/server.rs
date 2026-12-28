@@ -7,7 +7,7 @@ use pointsman::binding::Mode;
 use pointsman::config::{load, Config};
 use pointsman::log::{Log, Options};
 use pointsman::record::Record;
-use pointsman::server::{connection_limit, open_files_in, Server};
+use pointsman::server::Server;
 use telegraph::live::Live;
 use tempfile::TempDir;
 
@@ -289,38 +289,4 @@ fn an_event_is_routed_by_the_config_current_when_it_is_stored() {
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 202"), "{response}");
     assert_eq!(stored(&running)[0].to, ["audit"]);
-}
-
-#[test]
-fn the_open_file_limit_is_read_from_the_limits_text() {
-    let text = "Limit                     Soft Limit           Hard Limit           Units     \n\
-                Max cpu time              unlimited            unlimited            seconds   \n\
-                Max open files            1024                 524288               files     \n";
-    assert_eq!(open_files_in(text), Some(1024));
-    let unlimited = text.replace(
-        "1024                 524288",
-        "unlimited            unlimited",
-    );
-    assert_eq!(open_files_in(&unlimited), None);
-    assert_eq!(open_files_in(""), None);
-}
-
-#[test]
-fn connections_are_limited_to_what_the_open_file_limit_leaves() {
-    let yaml = "
-destinations:
-  a: { url: 'http://a/in' }
-  b: { url: 'http://b/in', concurrency: 2 }
-routes: []
-";
-    let config = load(yaml, &|_| None).unwrap();
-    // 64 for the rest, and each destination's connections and 8 more: (32 + 8) + (2 + 8).
-    let others = 64 + 40 + 10;
-    assert_eq!(connection_limit(Some(1024), &config), 1024 - others);
-    assert_eq!(connection_limit(Some(2048), &config), 2048 - others);
-    // Never more than the most, and enough to answer however low the limit.
-    assert_eq!(connection_limit(Some(1 << 20), &config), 4096);
-    assert_eq!(connection_limit(None, &config), 4096);
-    assert_eq!(connection_limit(Some(100), &config), 16);
-    assert_eq!(connection_limit(Some(0), &config), 16);
 }
