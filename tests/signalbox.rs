@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use telegraph::connection::Health;
 use telegraph::testing::{Followed, Stationmaster, TIMES};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -164,6 +166,47 @@ fn failing(down: &Arc<AtomicBool>) -> Receiver {
             200
         })
     })
+}
+
+fn health(ready: bool, reason: &str) -> Option<Health> {
+    Some(Health {
+        ready,
+        reason: reason.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    })
+}
+
+/// Waits for a report that says this. What is true only after the first report is in the next, which
+/// pointsman sends 15 s later.
+fn until_told(yard: &Yard, expected: Option<Health>) {
+    let start = Instant::now();
+    loop {
+        let told = yard.signalbox.feed.seen().health;
+        if told == expected {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "told {told:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn signalbox_is_told_how_it_is() {
+    let yard = Yard::new();
+    until_told(&yard, health(true, ""));
+}
+
+#[test]
+fn signalbox_is_told_why_it_takes_no_events() {
+    let mut yard = Yard::without_pointsman();
+    // Too little for even one event.
+    yard.base = yard.base.replace("/data' }", "/data', max_disk: 1KiB }");
+    yard.start();
+    until_told(&yard, health(false, "the disk limit is reached"));
+    assert!(yard
+        .pointsman()
+        .send("GET /readyz", "", "")
+        .contains("the disk limit is reached"));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::connection::{Follower, Times};
+use telegraph::connection::{Follower, Health, Times, Usage};
 use telegraph::guard::Guard;
 use telegraph::live::Live;
 use telegraph::process::{self, Reload};
@@ -98,6 +98,15 @@ fn run(path: &str, drop_removed: bool) -> ExitCode {
     }
 }
 
+fn health(readiness: Result<(), String>) -> Health {
+    let reason = readiness.err();
+    Health {
+        ready: reason.is_none(),
+        reason: reason.unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
 fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
     let text = read(path)?;
     let config = parse(path, &text)?;
@@ -142,6 +151,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             ),
         };
         let ready = server.ready();
+        let readiness = server.readiness();
         // Installed before saying we are listening; until then a signal ends the process.
         let (hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
         for result in ["applied", "refused"] {
@@ -193,6 +203,9 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 };
                 let follower =
                     follower.map_err(|error| format!("{}: {error}", copy.display()))?;
+                // signalbox is told how this is, with each report. Nothing is counted for it yet.
+                let health = move || health(readiness());
+                let follower = follower.telling(health, Usage::default());
                 let mut status = follower.status();
                 let follow = tokio::spawn(follower.run());
                 let (config, log, own) = (config.clone(), log.clone(), own.clone());

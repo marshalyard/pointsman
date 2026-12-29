@@ -169,6 +169,8 @@ It needs the `stationmaster` section, and pointsman signs in with the same key. 
 - **Events that waited for a destination of the file** go to the subscription of the same name. If some wait for one
   that signalbox does not have, pointsman stops and says so. Add it, or start once with `--drop-removed`.
 - A change of the config file needs a restart.
+- **signalbox is told how pointsman is,** as `/readyz` says and with the version, every 15 s. `yard status` shows it, so
+  it can be up to 15 s behind.
 
 ## Tracing
 

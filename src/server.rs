@@ -58,6 +58,12 @@ impl Server {
         self.state.ready.clone()
     }
 
+    /// Why nothing is accepted, if nothing is, as `/readyz` says at the time it is asked.
+    pub fn readiness(&self) -> impl Fn() -> Result<(), String> + Send + Sync + 'static {
+        let state = self.state.clone();
+        move || readiness(&state)
+    }
+
     /// `guard` decides who may send events. Without it, only the token in the config does.
     pub async fn bind(
         config: Arc<Live<Config>>,
