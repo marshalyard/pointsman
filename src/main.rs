@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::connection::{Follower, Health, Times, Usage};
+use telegraph::connection::{Follower, Health, Times};
 use telegraph::guard::Guard;
 use telegraph::live::Live;
 use telegraph::process::{self, Reload};
@@ -203,9 +203,9 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 };
                 let follower =
                     follower.map_err(|error| format!("{}: {error}", copy.display()))?;
-                // signalbox is told how this is, with each report. Nothing is counted for it yet.
+                // signalbox is told how this is and what was used, with each report.
                 let health = move || health(readiness());
-                let follower = follower.telling(health, Usage::default());
+                let follower = follower.telling(health, log.metrics().totals());
                 let mut status = follower.status();
                 let follow = tokio::spawn(follower.run());
                 let (config, log, own) = (config.clone(), log.clone(), own.clone());

@@ -192,6 +192,11 @@ impl Worker {
     fn counted_attempt(&self, result: &str) {
         let labels = format!("{},result=\"{result}\"", metrics::destination(&self.name));
         self.log.metrics().add(metrics::DELIVERIES, &labels, 1);
+        let measure = match result {
+            "delivered" => "delivered",
+            _ => "failed_attempts",
+        };
+        self.log.metrics().used(&self.name, measure);
     }
 
     /// Waits for what is being sent and records how it ended, starting nothing new.
@@ -437,6 +442,7 @@ impl Worker {
                     let outcome = if destination.on_failure == OnFailure::DeadLetter {
                         store.dead.add(&event, number, &reason);
                         self.log.metrics().add(metrics::DEAD_LETTERED, &labels, 1);
+                        self.log.metrics().used(&self.name, "dead_lettered");
                         "dead-lettered"
                     } else {
                         self.log.metrics().add(metrics::DROPPED, &labels, 1);

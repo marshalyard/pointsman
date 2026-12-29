@@ -306,7 +306,10 @@ async fn handle(
         Err(problem) => Err(problem),
     };
     match stored {
-        Ok(_) => answer(StatusCode::ACCEPTED, ""),
+        Ok(_) => {
+            state.log.metrics().received(tenant);
+            answer(StatusCode::ACCEPTED, "")
+        }
         Err(AppendError::Limited(limit)) => limited(&state, tenant, limit),
         Err(problem @ AppendError::Busy) => {
             answer(StatusCode::TOO_MANY_REQUESTS, &problem.to_string())

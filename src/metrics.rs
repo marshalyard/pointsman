@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use telegraph::connection::Usage;
 use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
@@ -90,9 +91,31 @@ const HELP: [(&str, &str, &str); 15] = [
 type Series = (&'static str, String);
 
 #[derive(Default)]
-pub struct Metrics(Mutex<BTreeMap<Series, u64>>);
+pub struct Metrics {
+    series: Mutex<BTreeMap<Series, u64>>,
+    /// What tenants used, for signalbox. Kept apart, so that removing a destination takes nothing
+    /// back.
+    totals: Usage,
+}
 
 impl Metrics {
+    /// Where what is used is counted.
+    pub fn totals(&self) -> Usage {
+        self.totals.clone()
+    }
+
+    /// An event of this tenant was accepted.
+    pub fn received(&self, tenant: &str) {
+        self.totals.add(tenant, "", "received", 1);
+    }
+
+    /// Something that happened for a destination, named as in the config: a subscription of signalbox.
+    pub fn used(&self, destination: &str, measure: &str) {
+        let (tenant, name) = parts(destination);
+        let resource = format!("subscription/{name}");
+        self.totals.add(tenant, &resource, measure, 1);
+    }
+
     /// Adds `by` to a series. Adding nothing makes it show before anything has happened.
     pub fn add(&self, name: &'static str, labels: &str, by: u64) {
         *self.series().entry((name, labels.to_string())).or_default() += by;
@@ -134,7 +157,7 @@ impl Metrics {
     }
 
     fn series(&self) -> MutexGuard<'_, BTreeMap<Series, u64>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.series.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

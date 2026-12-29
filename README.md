@@ -171,6 +171,9 @@ It needs the `stationmaster` section, and pointsman signs in with the same key. 
 - A change of the config file needs a restart.
 - **signalbox is told how pointsman is,** as `/readyz` says and with the version, every 15 s. `yard status` shows it, so
   it can be up to 15 s behind.
+- **And what was used:** the events each tenant had accepted, and for each subscription the deliveries, failed attempts
+  and dead letters. `yard usage` shows it. What was not told before a crash, at most 15 s of it, is lost, so this is not
+  for billing.
 
 ## Tracing
 

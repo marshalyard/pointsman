@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,6 +208,43 @@ fn signalbox_is_told_why_it_takes_no_events() {
         .pointsman()
         .send("GET /readyz", "", "")
         .contains("the disk limit is reached"));
+}
+
+#[test]
+fn signalbox_is_told_what_was_used() {
+    let mut yard = Yard::new();
+    let receiver = Receiver::ok();
+    yard.set("default", "orders", orders(&receiver));
+    let down = Arc::new(AtomicBool::new(true));
+    let failing = failing(&down);
+    let refunds = json!({"match": {"type": "refund.*"}, "url": failing.url(),
+                         "retry": {"max_attempts": 2, "backoff": "10ms", "max_backoff": "50ms"}});
+    yard.set("default", "refunds", refunds);
+    yard.order("order.made");
+    yard.order("order.made");
+    yard.order("refund.asked");
+    // Not taken, so not received.
+    assert_eq!(yard.send("/events", &yard.ci, "ping"), 422);
+
+    let expected: BTreeMap<(String, String), u64> = [
+        ("", "received", 3),
+        ("subscription/orders", "delivered", 2),
+        ("subscription/refunds", "failed_attempts", 2),
+        ("subscription/refunds", "dead_lettered", 1),
+    ]
+    .map(|(resource, measure, number)| ((resource.into(), measure.into()), number))
+    .into();
+    let mut used = BTreeMap::new();
+    let start = Instant::now();
+    while used != expected {
+        for one in yard.signalbox.feed.take_used() {
+            assert_eq!(one.total.tenant, "default");
+            used.insert((one.total.resource, one.total.measure), one.total.number);
+        }
+        // It is in the next report, which pointsman sends 15 s after the last.
+        assert!(start.elapsed() < Duration::from_secs(40), "{used:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
