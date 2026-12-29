@@ -207,7 +207,7 @@ impl Delivery {
     }
 
     /// Whether any stored event has yet to be delivered to `name`, or given up on.
-    fn is_waiting(&self, name: &str) -> io::Result<bool> {
+    pub(crate) fn is_waiting(&self, name: &str) -> io::Result<bool> {
         // Read before the journal's count: an event is in the journal before the cursor
         // passes it.
         let cursor = self.log.cursor(name).unwrap_or(0);

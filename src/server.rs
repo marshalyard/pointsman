@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,14 +41,23 @@ pub struct Server {
     state: State,
 }
 
+/// Why nothing is accepted yet.
+const NOT_READY: &str = "waiting for signalbox to say where events go";
+
 #[derive(Clone)]
 struct State {
     config: Arc<Live<Config>>,
     log: Arc<Log>,
     guard: Option<Arc<Guard>>,
+    ready: Arc<AtomicBool>,
 }
 
 impl Server {
+    /// Nothing is accepted while this is unset, as it would be matched to nothing.
+    pub fn ready(&self) -> Arc<AtomicBool> {
+        self.state.ready.clone()
+    }
+
     /// `guard` decides who may send events. Without it, only the token in the config does.
     pub async fn bind(
         config: Arc<Live<Config>>,
@@ -65,7 +75,12 @@ impl Server {
             body_timeout: Duration::from_secs(30),
             max_connections: MAX_CONNECTIONS,
             listener,
-            state: State { config, log, guard },
+            state: State {
+                config,
+                log,
+                guard,
+                ready: Arc::new(AtomicBool::new(true)),
+            },
         })
     }
 
@@ -145,8 +160,11 @@ async fn respond(state: State, body_timeout: Duration, request: Request<Incoming
     response
 }
 
-/// Not ready when there may be no room for the next event.
+/// Not ready when there may be no room for the next event, or where it goes is not known.
 fn readiness(state: &State) -> Result<(), String> {
+    if !state.ready.load(Ordering::Acquire) {
+        return Err(NOT_READY.into());
+    }
     let largest = state.config.get().server.max_event_size;
     if state.log.used_bytes().saturating_add(largest) > state.log.max_disk() {
         return Err("the disk limit is reached".into());
@@ -241,6 +259,10 @@ async fn handle(
         if let Err(refusal) = permitted(guard, &sender, tenant, &event.attributes, id.as_deref()) {
             return refusal;
         }
+    }
+    if !state.ready.load(Ordering::Acquire) {
+        let response = answer(StatusCode::SERVICE_UNAVAILABLE, NOT_READY);
+        return with(response, RETRY_AFTER, "1");
     }
     if !config.tenants.contains_key(tenant) {
         return no_tenant();

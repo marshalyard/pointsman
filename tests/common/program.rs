@@ -153,24 +153,31 @@ impl Station {
     }
 
     pub fn allow_in(&mut self, tenant: &str, conditions: Value) -> String {
-        let policy = json!({"policy": {"applies_to": "holders", "statements": [
-            {"effect": "allow", "actions": ["pointsman:SendEvent"],
-             "resources": [format!("pointsman:{tenant}:events")], "conditions": conditions}]}});
-        let policy = serde_json::from_value(policy).unwrap();
-        let policy_name = format!("stationmaster:{tenant}:policy/send");
-        let ci = format!("stationmaster:{tenant}:account/ci");
-        self.stationmaster.set(&policy_name, &policy);
-        let who = self.stationmaster.identity(&ci);
-        let mut entry = signs(&who, &[]);
-        entry.holds = vec![policy_name.parse().unwrap()];
-        self.stationmaster.set(&ci, &entry);
+        let token = allow(&mut self.stationmaster, tenant, conditions);
         self.settled();
-        token(&who, &ci, "pointsman")
+        token
     }
 
     pub fn settled(&self) {
         self.runtime.block_on(self.stationmaster.settled());
     }
+}
+
+/// Tells `stationmaster` that `ci` of this tenant may send events, under these conditions. Returns the
+/// header that it sends.
+pub fn allow(stationmaster: &mut Stationmaster, tenant: &str, conditions: Value) -> String {
+    let policy = json!({"policy": {"applies_to": "holders", "statements": [
+        {"effect": "allow", "actions": ["pointsman:SendEvent"],
+         "resources": [format!("pointsman:{tenant}:events")], "conditions": conditions}]}});
+    let policy = serde_json::from_value(policy).unwrap();
+    let policy_name = format!("stationmaster:{tenant}:policy/send");
+    let ci = format!("stationmaster:{tenant}:account/ci");
+    stationmaster.set(&policy_name, &policy);
+    let who = stationmaster.identity(&ci);
+    let mut entry = signs(&who, &[]);
+    entry.holds = vec![policy_name.parse().unwrap()];
+    stationmaster.set(&ci, &entry);
+    token(&who, &ci, "pointsman")
 }
 
 pub fn token(who: &Identity, subject: &str, to: &str) -> String {

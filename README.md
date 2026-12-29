@@ -147,6 +147,29 @@ tenants:
 - Connections and the queue for writing are still shared. Set `events_per_second` for a tenant that you do not
   trust to keep to its share.
 
+## With signalbox
+
+[signalbox](https://github.com/marshalyard/signalbox) can say where events go, in place of the config:
+
+```yaml
+signalbox:
+  url: https://signalbox:8050
+  public_key: "77ab…"            # what signalbox writes to its log when it starts
+```
+
+It needs the `stationmaster` section, and pointsman signs in with the same key. `destinations`, `routes` and
+`tenants` then cannot be in the file. Each **subscription** of signalbox is one destination, with what it matches.
+
+- **Until a new pointsman knows them all, it answers `503`,** so that no event is accepted and matched to nothing.
+  After a restart it starts from its copy, `signalbox.json` in `storage.path`, also while signalbox is down.
+- **A tenant is there while it has a subscription.** Before that, its events get `404`.
+- **A subscription that is removed matches nothing at once,** and goes when nothing waits for it. With the default
+  retries, one whose receiver keeps failing can take over an hour.
+- **What cannot run is refused,** with the reason, and everything else goes on.
+- **Events that waited for a destination of the file** go to the subscription of the same name. If some wait for one
+  that signalbox does not have, pointsman stops and says so. Add it, or start once with `--drop-removed`.
+- A change of the config file needs a restart.
+
 ## Tracing
 
 Off unless `tracing.endpoint` names an OpenTelemetry collector that takes OTLP over HTTP with JSON

@@ -169,6 +169,19 @@ routes:
 
 No scripting or transform plugins. Heavy extras become optional build features.
 
+## Destinations from signalbox
+
+With a `signalbox` section, destinations and routes are items that pointsman follows over the connection that
+[telegraph](https://github.com/marshalyard/telegraph) keeps, one `subscription` each: a destination **together with
+what it matches**, so that it is right or wrong as a whole. The fields are those of a destination in the file, and
+`match`, which can be a list. Nothing in an item is filled in from the environment or from files.
+
+- **Delivery starts once all are known.** Added one by one after it, each would begin with new events and pass the
+  ones that waited for it.
+- **Removal is one step for the sender and two inside:** the routes go at once, and the destination once nothing
+  waits for it. Until then pointsman reports that it is still working on it.
+- Each change is a reload, with its checks. The limit on open files refuses a subscription that does not fit.
+
 ## Reload
 
 `SIGHUP` reloads the config. With `server.watch_config: true`, so does a change to the file,
@@ -192,7 +205,7 @@ once it has read the same for a second.
 ## Operating
 
 - `GET /healthz` answers while the process runs. `GET /readyz` is `503` when there may be no room
-  on disk for the next event.
+  on disk for the next event, and until signalbox has said where events go.
 - `GET /metrics`, in the Prometheus format: requests by status, delivery attempts by result,
   dead-lettered and dropped events, discarded dead letters, retries pending, records unread, disk used and reloads.
 - These three need no token and are served on the same address as `/events`, so limit who can

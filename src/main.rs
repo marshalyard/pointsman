@@ -1,15 +1,16 @@
 //! pointsman: a CloudEvents router. It accepts events, stores them and delivers them.
 
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::connection::Times;
+use telegraph::connection::{Follower, Times};
 use telegraph::guard::Guard;
 use telegraph::live::Live;
 use telegraph::process::{self, Reload};
 use telegraph::trace::Tracer;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use pointsman::config::Config;
 use pointsman::delivery::{self, Delivery};
@@ -17,6 +18,7 @@ use pointsman::log::{Log, Options};
 use pointsman::metrics;
 use pointsman::room::{open_file_limit, Room, MAX_CONNECTIONS};
 use pointsman::server::Server;
+use pointsman::signalbox::Told;
 
 const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
 
@@ -127,8 +129,19 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             .await
             .map_err(|error| format!("cannot listen: {error}"))?;
         server.max_connections = room.connections;
-        let mut delivery = delivery::start(config.clone(), log.clone(), drop_removed, own.clone())
-            .map_err(|error| error.to_string())?;
+        // With signalbox, where events go is not known yet.
+        let told = config.get().signalbox.clone();
+        let mut delivery = match told {
+            Some(_) => {
+                server.ready().store(false, Ordering::Release);
+                None
+            }
+            None => Some(
+                delivery::start(config.clone(), log.clone(), drop_removed, own.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
+        let ready = server.ready();
         // Installed before saying we are listening; until then a signal ends the process.
         let (hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
         for result in ["applied", "refused"] {
@@ -137,7 +150,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         }
         let address = server.local_addr().map_err(|error| error.to_string())?;
         eprintln!("listening on {address}");
-        if let Some(own) = own {
+        if let Some(own) = &own {
             eprintln!("{} has the public key {}", own.name, own.key.public());
             if config.get().server.bearer_token.is_some() {
                 eprintln!("warning: the single token still lets anyone in who has it");
@@ -164,21 +177,79 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             let _ = stopped.await;
         }));
 
+        let (failed, mut failure) = mpsc::channel::<String>(1);
+        let following = match (&told, &own) {
+            (Some(signalbox), Some(own)) => {
+                let base = config.get();
+                let told = Told::new(base.clone(), config.clone(), room);
+                let state = told.state();
+                let to_follow = signalbox.to_follow(own.clone());
+                let to_follow = to_follow.map_err(|error| error.to_string())?;
+                let copy = log.dir().join("signalbox.json");
+                // All that was saved is taken before anything is delivered.
+                let follower = tokio::select! {
+                    opened = Follower::open(to_follow, copy.clone(), told) => opened,
+                    () = end.asked() => return Ok(()),
+                };
+                let follower =
+                    follower.map_err(|error| format!("{}: {error}", copy.display()))?;
+                let mut status = follower.status();
+                let follow = tokio::spawn(follower.run());
+                let (config, log, own) = (config.clone(), log.clone(), own.clone());
+                let shared = state.clone();
+                let start = tokio::spawn(async move {
+                    if status.borrow().revision.is_none() {
+                        eprintln!("waiting for signalbox to say where events go");
+                    }
+                    // It is known once a list has arrived, now or before.
+                    if status.wait_for(|now| now.revision.is_some()).await.is_err() {
+                        return;
+                    }
+                    let mut state = shared.lock().await;
+                    match delivery::start(config, log, drop_removed, Some(own)) {
+                        Ok(delivery) => {
+                            state.delivery = Some(delivery);
+                            ready.store(true, Ordering::Release);
+                        }
+                        Err(problem) => {
+                            let _ = failed.send(problem.to_string()).await;
+                        }
+                    }
+                });
+                Some((state, follow, start))
+            }
+            _ => None,
+        };
+
+        let mut problem = None;
         tokio::select! {
-            () = reload_when_asked(path, text, room, &config, &log, &mut delivery, hang_up) => {}
+            () = reload_when_asked(path, text, room, &config, &log, delivery.as_mut(), hang_up) => {}
+            Some(failed) = failure.recv() => problem = Some(failed),
             () = end.asked() => {}
         }
 
         eprintln!("stopping");
         let _ = stop_server.send(());
+        if let Some((state, follow, start)) = following {
+            // With the lock, neither is in the middle of a change.
+            let mut state = state.lock().await;
+            follow.abort();
+            start.abort();
+            delivery = state.delivery.take();
+        }
         let finish = async {
-            let _ = tokio::join!(server, delivery.shutdown());
+            let shutdown = async {
+                if let Some(delivery) = &mut delivery {
+                    delivery.shutdown().await;
+                }
+            };
+            let _ = tokio::join!(server, shutdown);
             // After the last spans have ended.
             log.tracer().flush().await;
         };
         end.finish(finish, "unfinished deliveries will be sent again")
             .await;
-        Ok(())
+        problem.map_or(Ok(()), Err)
     })
 }
 
@@ -189,7 +260,7 @@ async fn reload_when_asked(
     room: Room,
     config: &Live<Config>,
     log: &Log,
-    delivery: &mut Delivery,
+    mut delivery: Option<&mut Delivery>,
     mut hang_up: Reload,
 ) {
     let mut tick = tokio::time::interval(WATCH_EVERY);
@@ -215,6 +286,14 @@ async fn reload_when_asked(
             }
         };
         changed = None;
+        // What is served is from signalbox, and what was read here would replace it.
+        let Some(delivery) = delivery.as_deref_mut() else {
+            if let Ok(text) = text {
+                applied = text;
+            }
+            eprintln!("reload refused: with signalbox, a change of the config needs a restart");
+            continue;
+        };
         let outcome = match text {
             Ok(text) => {
                 // Remembered even if refused, so that the refusal is reported once.

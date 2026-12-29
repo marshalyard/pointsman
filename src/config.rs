@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
+use telegraph::config::SignalboxFile;
 use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
-pub use telegraph::config::{Errors, Tracing};
+pub use telegraph::config::{Errors, Signalbox, Tracing};
 use telegraph::guard;
 use telegraph::identity::Name;
 
@@ -25,6 +27,34 @@ pub struct Config {
     pub stationmaster: Option<guard::Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+    /// Who says where events go. With it, the file has no destinations, routes or tenants.
+    pub signalbox: Option<Signalbox>,
+    /// What applies to a subscription that does not say otherwise.
+    defaults: Defaults,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Defaults {
+    settings: Settings,
+    smallest_limit: u64,
+    /// Of the default tenant, the only one whose limits the file can say with signalbox.
+    max_destinations: Option<usize>,
+}
+
+/// What one item of signalbox says: a destination, together with what it matches.
+#[derive(Debug, Clone)]
+pub struct Subscription {
+    destination: Destination,
+    routes: Vec<Route>,
+    /// Matches nothing more, and goes when nothing waits for it.
+    pub(crate) draining: bool,
+}
+
+/// The [`key`] of the destination that the item called `name` is, such as
+/// `pointsman:shop:subscription/orders`.
+pub(crate) fn subscription_key(name: &str) -> Option<String> {
+    let (tenant, rest) = name.strip_prefix("pointsman:")?.split_once(':')?;
+    Some(key(tenant, rest.strip_prefix("subscription/")?))
 }
 
 impl Config {
@@ -114,6 +144,7 @@ struct File {
     #[serde(default)]
     defaults: Overrides,
     stationmaster: Option<StationmasterFile>,
+    signalbox: Option<SignalboxFile>,
     #[serde(default)]
     tracing: TracingFile,
     destinations: Option<BTreeMap<String, DestinationFile>>,
@@ -227,6 +258,12 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let connected = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
+    let told = file.signalbox.is_some();
+    let signalbox = check.signalbox(file.signalbox, connected);
+    if told && (file.destinations.is_some() || file.routes.is_some() || !file.tenants.is_empty()) {
+        let problem = "come from signalbox; remove `destinations`, `routes` and `tenants` here";
+        check.fail("destinations", problem);
+    }
 
     let builtin = Settings {
         concurrency: 32,
@@ -250,7 +287,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     );
 
     let alone = file.tenants.is_empty();
-    if alone {
+    if alone && !told {
         // None at all is fine, but not by accident: a reload would remove them all.
         if file.destinations.is_none() {
             check.fail(
@@ -289,6 +326,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     }
     let mut destinations = BTreeMap::new();
     let mut tenants = BTreeMap::new();
+    let max_destinations = all[0].limits.max_destinations;
     // So that one tenant alone cannot fill the disk for the others.
     let share = (!alone).then_some(storage.max_disk / 2);
     for owned in all {
@@ -325,7 +363,114 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         tenants,
         stationmaster,
         tracing,
+        signalbox,
+        defaults: Defaults {
+            settings: defaults,
+            smallest_limit,
+            max_destinations,
+        },
     })
+}
+
+impl Config {
+    /// Reads and checks the item called `name`, as strictly as the file is read. Nothing in it is filled
+    /// in from here: it could name a file or a variable of this process.
+    pub(crate) fn subscription(
+        &self,
+        name: &str,
+        spec: &Value,
+    ) -> Result<(String, Subscription), String> {
+        let wrong = || format!("`{name}` is not the name of a subscription");
+        let key = subscription_key(name).ok_or_else(wrong)?;
+        let (tenant, own) = parts(&key);
+        if spec.to_string().contains("${") {
+            return Err("`${…}` cannot be used in what signalbox says".into());
+        }
+        let mut fields = spec
+            .as_object()
+            .cloned()
+            .ok_or("it is not a set of fields")?;
+        let matches = fields.remove("match").ok_or("it has no `match`")?;
+        let matches = match matches {
+            Value::Array(several) => several,
+            one => vec![one],
+        };
+        if matches.is_empty() {
+            return Err("`match` lists nothing".into());
+        }
+        let file: DestinationFile =
+            serde_json::from_value(fields.into()).map_err(|problem| problem.to_string())?;
+        let none = |_: &str| None;
+        let mut check = Check::new(&none);
+        if tenant != DEFAULT {
+            check.short_name("tenant", tenant);
+        }
+        let mut routes = Vec::new();
+        for matches in matches {
+            let matches =
+                serde_json::from_value(matches).map_err(|problem| format!("match: {problem}"))?;
+            let raw = RouteFile {
+                matches,
+                to: vec![key.clone()],
+                fallback: false,
+            };
+            routes.push(route(&mut check, "subscription", raw));
+        }
+        let destination = destination(
+            &mut check,
+            "subscription",
+            &key,
+            own,
+            file,
+            self.defaults.settings,
+            self.defaults.smallest_limit,
+        );
+        let problems = |errors: Errors| errors.to_string().replace('\n', "; ");
+        check.finish(()).map_err(problems)?;
+        let destination = destination.ok_or("it cannot be read")?;
+        let subscription = Subscription {
+            destination,
+            routes,
+            draining: false,
+        };
+        Ok((key, subscription))
+    }
+
+    /// This config with what signalbox says, or why they do not fit together.
+    pub(crate) fn told<'a>(
+        &self,
+        subscriptions: impl Iterator<Item = (&'a String, &'a Subscription)>,
+    ) -> Result<Self, String> {
+        let mut config = self.clone();
+        let mut folded = std::collections::BTreeSet::new();
+        for (key, subscription) in subscriptions {
+            // Some filesystems ignore case, so these would share a file.
+            if !folded.insert(key.to_ascii_lowercase()) {
+                return Err(format!("`{key}` differs from another name only in case"));
+            }
+            let destination = subscription.destination.clone();
+            config.destinations.insert(key.clone(), destination);
+            let tenant = config.tenants.entry(parts(key).0.into()).or_default();
+            if !subscription.draining {
+                tenant.routes.extend(subscription.routes.iter().cloned());
+            }
+        }
+        let own = config.destinations.keys();
+        let own = own.filter(|key| parts(key).0 == DEFAULT).count();
+        if let Some(most) = self.defaults.max_destinations.filter(|most| own > *most) {
+            return Err(format!(
+                "{own} destinations are more than the limit of {most}"
+            ));
+        }
+        // So that one tenant alone cannot fill the disk for the others.
+        if config.tenants.len() > 1 {
+            let share = self.storage.max_disk / 2;
+            for tenant in config.tenants.values_mut() {
+                tenant.limits.max_disk.get_or_insert(share);
+            }
+        }
+        Ok(config)
+    }
 }
 
 /// What the file says about one tenant.
@@ -420,7 +565,7 @@ fn tenant(
     (tenant, routes)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Settings {
     concurrency: u32,
     timeout: Duration,
