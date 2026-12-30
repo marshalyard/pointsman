@@ -22,6 +22,8 @@ use tokio::sync::{oneshot, watch};
 use crate::config::{Durability, Storage};
 use crate::metrics::Metrics;
 use crate::tenant::{file_name, parts, Accounts, Held, Limit, Limits, DEFAULT};
+pub(crate) use telegraph::records::sync_dir;
+use telegraph::records::RECORD_HEADER;
 use telegraph::trace::Tracer;
 
 pub use segment::Reader;
@@ -292,7 +294,7 @@ impl Log {
 
     /// Counts a record that was there when the log was opened.
     pub fn count_stored(&self, tenant: &str, offset: u64, record: &[u8]) {
-        let bytes = segment::HEADER + record.len() as u64;
+        let bytes = RECORD_HEADER + record.len() as u64;
         self.shared.accounts().stored(tenant, offset, bytes);
     }
 
@@ -366,9 +368,4 @@ impl Drop for Log {
             let _ = writer.join();
         }
     }
-}
-
-/// Makes a file's creation, renaming or removal durable.
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
 }

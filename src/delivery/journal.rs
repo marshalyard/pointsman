@@ -8,7 +8,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::log::segment::{self, HEADER, SEGMENT_HEADER};
+use telegraph::records::{self, FILE_HEADER, RECORD_HEADER};
+
+use crate::log::segment::MAGIC;
 use crate::log::sync_dir;
 
 /// Smaller files are not worth rewriting.
@@ -81,19 +83,18 @@ fn payload(kind: u8, id: u64, attempts: u32, due: u64, record: &[u8]) -> Vec<u8>
 /// Appends `payload` as a record. Every record marked `after_sync` shows that what is before
 /// it reached the disk.
 fn frame(payload: &[u8], after_sync: bool, salt: u32, into: &mut Vec<u8>) {
-    let length = u32::try_from(payload.len()).expect("events are far below 4 GiB");
-    segment::encode(payload, length, after_sync, salt, into);
+    records::encode(payload, after_sync, salt, into);
 }
 
 impl Journal {
     pub fn open(path: &Path) -> io::Result<Self> {
         if !path.exists() {
-            segment::create_file(path)?;
+            records::create(path, &MAGIC)?;
         }
         let mut waiting = BTreeMap::new();
         let mut next_id = 0;
         let mut unknown = false;
-        let found = segment::recover_file(path, true, &mut |position, payload| {
+        let found = records::recover(path, &MAGIC, true, &mut |position, payload| {
             let Some((prefix, record)) = payload.split_at_checked(PREFIX) else {
                 unknown = true;
                 return;
@@ -219,7 +220,7 @@ impl Journal {
             return Ok(None);
         }
         let entry = self.waiting[&id];
-        let mut record = segment::read_record(&self.file, entry.position, self.salt)?;
+        let mut record = records::read(&self.file, entry.position, self.salt)?;
         record.drain(..PREFIX);
         self.queue.remove(&(due, id));
         Ok(Some(Due {
@@ -251,14 +252,14 @@ impl Journal {
         let live: u64 = self
             .waiting
             .values()
-            .map(|entry| HEADER + PREFIX as u64 + entry.length)
+            .map(|entry| RECORD_HEADER + PREFIX as u64 + entry.length)
             .sum();
         let above = if self.waiting.is_empty() {
             EMPTY_ABOVE
         } else {
             COMPACT_ABOVE
         };
-        if self.bytes <= above || self.bytes <= 2 * (SEGMENT_HEADER + live) {
+        if self.bytes <= above || self.bytes <= 2 * (FILE_HEADER + live) {
             return Ok(());
         }
         let temporary = self.path.with_extension("tmp");
@@ -266,11 +267,11 @@ impl Journal {
             Err(problem) if problem.kind() != io::ErrorKind::NotFound => return Err(problem),
             _ => {}
         }
-        let (mut file, salt) = segment::create_file(&temporary)?;
-        let mut bytes = SEGMENT_HEADER;
+        let (mut file, salt) = records::create(&temporary, &MAGIC)?;
+        let mut bytes = FILE_HEADER;
         let mut moved = self.waiting.clone();
         for (&id, entry) in &mut moved {
-            let mut old = segment::read_record(&self.file, entry.position, self.salt)?;
+            let mut old = records::read(&self.file, entry.position, self.salt)?;
             old.drain(..PREFIX);
             let mut buffer = Vec::new();
             // All of it is synced before the file is used, so every record says so.

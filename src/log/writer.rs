@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use super::segment::{self, HEADER, MAX_RECORD, SEGMENT_HEADER};
+use telegraph::records::{self, FILE_HEADER, MAX_RECORD, RECORD_HEADER};
+
+use super::segment;
 use super::{AppendError, Options, Shared};
 use crate::config::Durability;
 
@@ -127,17 +129,14 @@ impl Writer {
                 flushes.push(done);
                 continue;
             };
-            let size = HEADER + record.len() as u64;
+            let size = RECORD_HEADER + record.len() as u64;
             let filled = active.bytes + buffer.len() as u64;
-            let rotate = filled > SEGMENT_HEADER && filled + size > self.options.segment_size;
-            let needed = size + if rotate { SEGMENT_HEADER } else { 0 };
-            let length = u32::try_from(record.len())
-                .ok()
-                .filter(|&length| length <= MAX_RECORD);
-            let Some(length) = length.filter(|_| used + needed <= max_disk) else {
+            let rotate = filled > FILE_HEADER && filled + size > self.options.segment_size;
+            let needed = size + if rotate { FILE_HEADER } else { 0 };
+            if record.len() as u64 > u64::from(MAX_RECORD) || used + needed > max_disk {
                 let _ = done.send(Err(AppendError::Full));
                 continue;
-            };
+            }
             // The lock is not held while writing. Nobody else adds to what a tenant has stored.
             if let Err(limit) = self.shared.accounts().room(&tenant, size) {
                 let _ = done.send(Err(AppendError::Limited(limit)));
@@ -151,7 +150,7 @@ impl Writer {
             }
             // Marks the first record written since the last sync.
             let after_sync = self.unsynced_since.is_none() && buffer.is_empty();
-            segment::encode(&record, length, after_sync, active.salt, &mut buffer);
+            records::encode(&record, after_sync, active.salt, &mut buffer);
             used += needed;
             self.shared.accounts().stored(&tenant, next, size);
             accepted.push((done, next));
