@@ -22,7 +22,9 @@ use common::{eventually, settle, status, Receiver};
 struct Yard {
     pointsman: Option<Pointsman>,
     signalbox: Followed,
-    _stationmaster: Stationmaster,
+    stationmaster: Stationmaster,
+    /// Where pointsman keeps what it has.
+    storage: PathBuf,
     config: PathBuf,
     /// Without what says where destinations come from.
     base: String,
@@ -56,7 +58,8 @@ impl Yard {
         Self {
             pointsman: None,
             signalbox,
-            _stationmaster: stationmaster,
+            stationmaster,
+            storage,
             config: folder.path().join("config.yaml"),
             base,
             ci,
@@ -494,4 +497,168 @@ fn what_comes_from_signalbox_is_not_in_the_file_as_well() {
         !ok && said.contains("needs the `stationmaster` section"),
         "{said}"
     );
+}
+
+// Deleted tenants.
+
+/// Everything that pointsman keeps in files named after a destination of this tenant.
+fn files_of(yard: &Yard, tenant: &str) -> Vec<String> {
+    let mine = format!("{tenant}@");
+    let folders = ["retry", "dead", "cursors"].into_iter();
+    let files = folders.flat_map(|folder| std::fs::read_dir(yard.storage.join(folder)).unwrap());
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.starts_with(&mine)).collect()
+}
+
+/// Whether stationmaster has been told that the deletion is done.
+fn is_done(yard: &Yard) -> bool {
+    let seen = yard.stationmaster.feed.seen();
+    seen.working.is_empty() && seen.refused.is_empty()
+}
+
+impl Yard {
+    fn delete_tenant(&mut self, tenant: &str) {
+        self.stationmaster.delete_tenant(tenant);
+        self.runtime.block_on(self.stationmaster.settled());
+    }
+
+    /// The header of one who may send in `shop2`, after `shop` and `shop2` have a destination each.
+    fn two_shops(&mut self, ours: Value, theirs: Value) -> String {
+        let other = allow(&mut self.stationmaster, "shop2", json!({}));
+        self.runtime.block_on(self.stationmaster.settled());
+        self.set("shop", "orders", ours);
+        self.set("shop2", "orders", theirs);
+        eventually("both take events", || {
+            self.send("/tenants/shop/events", &self.shop, "order.made") == 202
+                && self.send("/tenants/shop2/events", &other, "order.made") == 202
+        });
+        other
+    }
+}
+
+#[test]
+fn a_deleted_tenant_is_thrown_away_without_delivering() {
+    let mut yard = Yard::new();
+    let down = Arc::new(AtomicBool::new(true));
+    let (ours, theirs) = (failing(&down), failing(&down));
+    let other = yard.two_shops(orders(&ours), orders(&theirs));
+    eventually("they are tried", || {
+        !ours.requests().is_empty() && !theirs.requests().is_empty()
+    });
+
+    yard.delete_tenant("shop");
+    eventually("it is done", || is_done(&yard));
+    settle();
+    let tried = ours.requests().len();
+    down.store(false, Ordering::SeqCst);
+    let before = theirs.requests().len();
+    eventually("the other goes on", || theirs.requests().len() > before);
+    settle();
+    assert_eq!(ours.requests().len(), tried);
+    assert_eq!(files_of(&yard, "shop"), Vec::<String>::new());
+    assert!(!files_of(&yard, "shop2").is_empty());
+    assert_eq!(
+        yard.send("/tenants/shop/events", &yard.shop, "order.made"),
+        404
+    );
+    assert_eq!(
+        yard.send("/tenants/shop2/events", &other, "order.made"),
+        202
+    );
+
+    // signalbox takes the subscription away as well, and there is nothing to wait for.
+    yard.remove("shop", "orders");
+    eventually("it is gone", || yard.working() == 0);
+
+    // The events are still in the log, and a restart makes nothing of them.
+    yard.stop();
+    yard.start();
+    settle();
+    assert_eq!(ours.requests().len(), tried);
+    assert_eq!(files_of(&yard, "shop"), Vec::<String>::new());
+    assert_eq!(
+        yard.send("/tenants/shop/events", &yard.shop, "order.made"),
+        404
+    );
+}
+
+#[test]
+fn dead_letters_of_a_deleted_tenant_go_too() {
+    let mut yard = Yard::new();
+    let down = Arc::new(AtomicBool::new(true));
+    let (ours, theirs) = (failing(&down), failing(&down));
+    let once = |receiver: &Receiver| {
+        let mut spec = orders(receiver);
+        spec["retry"]["max_attempts"] = 1.into();
+        spec
+    };
+    yard.two_shops(once(&ours), once(&theirs));
+    let letters = |tenant: &str| {
+        let file = yard.storage.join(format!("dead/{tenant}@orders.jsonl"));
+        std::fs::metadata(file).is_ok_and(|file| file.len() > 0)
+    };
+    eventually("both are given up on", || {
+        letters("shop") && letters("shop2")
+    });
+
+    yard.stationmaster.delete_tenant("shop");
+    yard.runtime.block_on(yard.stationmaster.settled());
+    let gone = || !yard.storage.join("dead/shop@orders.jsonl").exists();
+    eventually("they are gone", gone);
+    assert!(yard.storage.join("dead/shop2@orders.jsonl").exists());
+}
+
+#[test]
+fn a_deletion_made_while_pointsman_was_down_is_done_when_it_starts() {
+    let mut yard = Yard::new();
+    let down = Arc::new(AtomicBool::new(true));
+    let (ours, theirs) = (failing(&down), failing(&down));
+    yard.two_shops(orders(&ours), orders(&theirs));
+    eventually("they are tried", || !ours.requests().is_empty());
+
+    yard.stop();
+    // Nothing is there to say that it has it.
+    yard.stationmaster.delete_tenant("shop");
+    yard.start();
+    eventually("it is done", || is_done(&yard));
+    assert_eq!(files_of(&yard, "shop"), Vec::<String>::new());
+    assert!(!files_of(&yard, "shop2").is_empty());
+}
+
+#[test]
+fn destinations_of_the_file_are_not_served_for_a_deleted_tenant() {
+    let mut yard = Yard::without_pointsman();
+    let down = Arc::new(AtomicBool::new(true));
+    let receiver = failing(&down);
+    let shop = format!(
+        "{}tenants:\n  shop:\n    destinations:\n      orders: {{ url: '{}', retry: {{ max_attempts: 500, \
+         backoff: 10ms, max_backoff: 50ms }} }}\n    routes:\n      - {{ match: {{ type: order.* }}, to: [orders] }}\n",
+        yard.base,
+        receiver.url()
+    );
+    yard.start_with(&shop);
+    assert_eq!(
+        yard.send("/tenants/shop/events", &yard.shop, "order.made"),
+        202
+    );
+    eventually("it is tried", || !receiver.requests().is_empty());
+
+    yard.delete_tenant("shop");
+    eventually("it is done", || is_done(&yard));
+    settle();
+    let tried = receiver.requests().len();
+    down.store(false, Ordering::SeqCst);
+    settle();
+    assert_eq!(receiver.requests().len(), tried);
+    assert_eq!(
+        yard.send("/tenants/shop/events", &yard.shop, "order.made"),
+        404
+    );
+
+    // The file still has them, and a restart is not held up by that.
+    yard.stop();
+    yard.start_with(&shop);
+    settle();
+    assert_eq!(receiver.requests().len(), tried);
+    assert_eq!(files_of(&yard, "shop"), Vec::<String>::new());
 }

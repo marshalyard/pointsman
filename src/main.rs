@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use telegraph::connection::{Follower, Health, Times};
+use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::live::Live;
 use telegraph::process::{self, Reload};
@@ -18,7 +19,7 @@ use pointsman::log::{Log, Options};
 use pointsman::metrics;
 use pointsman::room::{open_file_limit, Room, MAX_CONNECTIONS};
 use pointsman::server::Server;
-use pointsman::signalbox::Told;
+use pointsman::signalbox::{self, Told};
 
 const USAGE: &str = "usage: pointsman run [--drop-removed] <config.yaml> | pointsman check <config.yaml> | pointsman --version | pointsman --help";
 
@@ -123,9 +124,12 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             log.set_tracer(tracer);
         }
+        let deletions = Deletions::default();
         let guard = match &config.get().stationmaster {
             Some(settings) => {
-                let opened = Guard::open("pointsman", settings, log.dir(), Times::default()).await;
+                let (dir, times) = (log.dir(), Times::default());
+                let opened =
+                    Guard::open_removing("pointsman", settings, dir, times, &deletions).await;
                 let (guard, follow) = opened.map_err(|error| error.to_string())?;
                 tokio::spawn(follow);
                 Some(guard)
@@ -136,17 +140,24 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
         // Bound first, so that nothing is delivered if the address is taken.
         let mut server = Server::bind(config.clone(), log.clone(), guard)
             .await
-            .map_err(|error| format!("cannot listen: {error}"))?;
+            .map_err(|error| format!("cannot listen: {error}"))?
+            .removing(deletions.clone());
         server.max_connections = room.connections;
         // With signalbox, where events go is not known yet.
         let told = config.get().signalbox.clone();
+        let start = {
+            let deletions = deletions.clone();
+            move |config, log, own| {
+                delivery::start_removing(config, log, drop_removed, own, deletions)
+            }
+        };
         let mut delivery = match told {
             Some(_) => {
                 server.ready().store(false, Ordering::Release);
                 None
             }
             None => Some(
-                delivery::start(config.clone(), log.clone(), drop_removed, own.clone())
+                start.clone()(config.clone(), log.clone(), own.clone())
                     .map_err(|error| error.to_string())?,
             ),
         };
@@ -219,7 +230,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                         return;
                     }
                     let mut state = shared.lock().await;
-                    match delivery::start(config, log, drop_removed, Some(own)) {
+                    match start(config, log, Some(own)) {
                         Ok(delivery) => {
                             state.delivery = Some(delivery);
                             ready.store(true, Ordering::Release);
@@ -229,7 +240,8 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                         }
                     }
                 });
-                Some((state, follow, start))
+                let removal = tokio::spawn(signalbox::remove_deleted(state.clone()));
+                Some((state, follow, start, removal))
             }
             _ => None,
         };
@@ -243,11 +255,12 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
 
         eprintln!("stopping");
         let _ = stop_server.send(());
-        if let Some((state, follow, start)) = following {
+        if let Some((state, follow, start, removal)) = following {
             // With the lock, neither is in the middle of a change.
             let mut state = state.lock().await;
             follow.abort();
             start.abort();
+            removal.abort();
             delivery = state.delivery.take();
         }
         let finish = async {
@@ -282,6 +295,9 @@ async fn reload_when_asked(
         let text = tokio::select! {
             () = hang_up.asked() => read(path),
             _ = tick.tick() => {
+                if let Some(delivery) = delivery.as_deref_mut() {
+                    delivery.remove_deleted().await;
+                }
                 if !config.get().server.watch_config {
                     continue;
                 }

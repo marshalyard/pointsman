@@ -146,6 +146,9 @@ tenants:
 - Files on disk are called `shop@resize`.
 - Connections and the queue for writing are still shared. Set `events_per_second` for a tenant that you do not
   trust to keep to its share.
+- **A tenant that stationmaster says was deleted is thrown away:** what waits for its destinations, their retries and
+  dead letters, **without delivering**, and then the destinations. Its events get `404` from then on, also if the file
+  still has it; remove it there yourself. Events stay in the log until their part of it goes, and are never delivered.
 
 ## With signalbox
 

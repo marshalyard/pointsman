@@ -436,6 +436,14 @@ impl Config {
         Ok((key, subscription))
     }
 
+    /// This config without what these tenants have.
+    pub(crate) fn without(&self, tenant: impl Fn(&str) -> bool) -> Self {
+        let mut config = self.clone();
+        config.destinations.retain(|key, _| !tenant(parts(key).0));
+        config.tenants.retain(|name, _| !tenant(name));
+        config
+    }
+
     /// This config with what signalbox says, or why they do not fit together.
     pub(crate) fn told<'a>(
         &self,

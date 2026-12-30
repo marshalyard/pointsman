@@ -84,6 +84,12 @@ holds the log, for as long as the destination's `timeout`, so keep that short.
 **Still shared:** connections, the queue for writing, and one crash. Each destination also still reads the whole
 log, so the cost grows with the events of all tenants.
 
+**A deleted tenant.** stationmaster tells pointsman, for good, which tenants were
+[deleted](https://marshalyard.github.io/docs/design/tenant-deletion.html). Their destinations leave the config that is
+served, whatever says it, and their journals, dead letters and cursors are removed without delivering anything. Their
+records stay in the log until its segments are pruned, and are never delivered, also after a restart. Events for such
+a tenant get `404`.
+
 ## Storage
 
 Append-only segment files.

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use telegraph::client;
+use telegraph::deletion::Deletions;
 use telegraph::identity::Identity;
 use telegraph::live::Live;
 use tokio::sync::watch;
@@ -41,6 +42,8 @@ pub struct Delivery {
     log: Arc<Log>,
     files: Files,
     sender: Sender,
+    /// The tenants of which nothing is delivered or kept.
+    deletions: Deletions,
     trusts_any: bool,
     workers: BTreeMap<String, Running>,
     /// Bytes counted against the disk limit for destinations that are not configured.
@@ -64,10 +67,25 @@ pub fn start(
     drop_removed: bool,
     own: Option<Identity>,
 ) -> io::Result<Delivery> {
+    start_removing(config, log, drop_removed, own, Deletions::default())
+}
+
+/// As [`start`], and serves nothing of the tenants that `deletions` says were deleted.
+pub fn start_removing(
+    config: Arc<Live<Config>>,
+    log: Arc<Log>,
+    drop_removed: bool,
+    own: Option<Identity>,
+    deletions: Deletions,
+) -> io::Result<Delivery> {
+    let deleted = |tenant: &str| deletions.is_deleted(tenant);
+    config.replace(config.get().without(deleted));
     let current = config.get();
     let files = Files::new(log.dir())?;
+    files.remove(deleted)?;
+    log.remove_cursors(deleted)?;
     log.set_limits(&current.limits());
-    check_removed(&current, &log, &files, drop_removed)?;
+    check_removed(&current, &log, &files, &deletions, drop_removed)?;
     let _ = release(&current, &log);
 
     let (client, trusts_any) = client::http(needs_tls(&current))?;
@@ -93,6 +111,7 @@ pub fn start(
         log: log.clone(),
         files,
         sender: Sender { client, own },
+        deletions,
         trusts_any,
         workers: BTreeMap::new(),
         retired,
@@ -140,8 +159,53 @@ impl Delivery {
         }
     }
 
+    /// Throws away what waits for the destinations of deleted tenants, without delivering it, and
+    /// removes those destinations. Nothing to do is quick.
+    pub async fn remove_deleted(&mut self) {
+        for tenant in self.deletions.wanted() {
+            match self.remove_tenant(&tenant).await {
+                Ok(()) => self.deletions.done(&tenant),
+                Err(problem) => {
+                    eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                    self.deletions.failed(&tenant, &problem.to_string());
+                }
+            }
+        }
+    }
+
+    async fn remove_tenant(&mut self, tenant: &str) -> io::Result<()> {
+        let its = |name: &str| name == tenant;
+        let old = self.config.get();
+        // A worker whose destination has gone ends, and drops what it was sending.
+        self.config.replace(old.without(its));
+        let theirs = old.destinations.keys().filter(|key| its(parts(key).0));
+        for name in theirs {
+            let Some(running) = self.workers.remove(name) else {
+                continue;
+            };
+            let counted = running.task.await.map_err(io::Error::other)?;
+            let labels = metrics::destination(name);
+            self.log.metrics().remove(metrics::RETRIES_PENDING, &labels);
+            self.retired.insert(name.clone(), counted);
+        }
+        self.files.remove(its)?;
+        self.log.remove_cursors(its)?;
+        let retired = self.retired.keys().filter(|name| its(parts(name).0));
+        for name in retired.cloned().collect::<Vec<_>>() {
+            if let Some(bytes) = self.retired.remove(&name) {
+                self.log
+                    .count_other_files(tenant, dead(bytes), Held::default());
+            }
+        }
+        self.log.passed(tenant, self.log.next_offset());
+        Ok(())
+    }
+
     /// Replaces the config with `new`, or changes nothing and says why.
     pub async fn reload(&mut self, new: Config) -> Result<(), String> {
+        // Or what a deleted tenant had would count as removed here, and hold the reload up.
+        self.remove_deleted().await;
+        let new = new.without(|tenant| self.deletions.is_deleted(tenant));
         let old = self.config.get();
         let mut problems = needing_restart(&old, &new);
         if needs_tls(&new) && !self.trusts_any {
@@ -211,7 +275,11 @@ impl Delivery {
         // Read before the journal's count: an event is in the journal before the cursor
         // passes it.
         let cursor = self.log.cursor(name).unwrap_or(0);
-        if self.workers[name].waiting.load(Ordering::Acquire) > 0 {
+        // There is none for a destination of a deleted tenant, for which nothing waits.
+        let Some(running) = self.workers.get(name) else {
+            return Ok(false);
+        };
+        if running.waiting.load(Ordering::Acquire) > 0 {
             return Ok(true);
         }
         let mut reader = self.log.reader(cursor);
@@ -308,6 +376,23 @@ impl Files {
         self.retry.join(format!("{}.journal", file_name(name)))
     }
 
+    /// Removes the journals and dead letters of the tenants that `gone` says are no more.
+    fn remove(&self, gone: impl Fn(&str) -> bool) -> io::Result<()> {
+        for dir in [&self.retry, &self.dead] {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                // What the default tenant has is named without one, and it is never deleted.
+                let tenant = name.to_str().and_then(|name| name.split_once('@'));
+                if tenant.is_some_and(|(tenant, _)| gone(tenant)) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+            sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
     fn letters(&self, name: &str) -> std::path::PathBuf {
         self.dead.join(format!("{}.jsonl", file_name(name)))
     }
@@ -333,8 +418,16 @@ fn names_in(dir: &Path, suffix: &str) -> io::Result<Vec<String>> {
 }
 
 /// Deals with events that wait for a destination the config no longer has.
-fn check_removed(config: &Config, log: &Log, files: &Files, drop: bool) -> io::Result<()> {
-    let known = |name: &str| config.destinations.contains_key(name);
+fn check_removed(
+    config: &Config,
+    log: &Log,
+    files: &Files,
+    deletions: &Deletions,
+    drop: bool,
+) -> io::Result<()> {
+    // What names a destination of a deleted tenant is never delivered, and nobody is asked about it.
+    let known =
+        |name: &str| config.destinations.contains_key(name) || deletions.is_deleted(parts(name).0);
     let mut waiting: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut journals = BTreeSet::new();

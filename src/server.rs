@@ -12,6 +12,7 @@ use http::header::{ALLOW, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use telegraph::access::Ask;
+use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::identity::Name;
 use telegraph::live::Live;
@@ -50,12 +51,19 @@ struct State {
     log: Arc<Log>,
     guard: Option<Arc<Guard>>,
     ready: Arc<AtomicBool>,
+    deletions: Deletions,
 }
 
 impl Server {
     /// Nothing is accepted while this is unset, as it would be matched to nothing.
     pub fn ready(&self) -> Arc<AtomicBool> {
         self.state.ready.clone()
+    }
+
+    /// Accepts nothing for the tenants that `deletions` says were deleted.
+    pub fn removing(mut self, deletions: Deletions) -> Self {
+        self.state.deletions = deletions;
+        self
     }
 
     /// Why nothing is accepted, if nothing is, as `/readyz` says at the time it is asked.
@@ -86,6 +94,7 @@ impl Server {
                 log,
                 guard,
                 ready: Arc::new(AtomicBool::new(true)),
+                deletions: Deletions::default(),
             },
         })
     }
@@ -222,6 +231,10 @@ async fn handle(
         }
         Err(refusal) => return refusal,
     };
+    // Also for one who may send everywhere, and when the file still has destinations for it.
+    if state.deletions.is_deleted(tenant) {
+        return no_tenant();
+    }
 
     let limit = usize::try_from(config.server.max_event_size).unwrap_or(usize::MAX);
     let body = match read(body, limit, body_timeout).await {

@@ -30,6 +30,16 @@ pub struct Told {
     look_next: Instant,
 }
 
+/// Removes what deleted tenants had, once there is a delivery. Never returns.
+pub async fn remove_deleted(state: Arc<Mutex<State>>) {
+    loop {
+        if let Some(delivery) = &mut state.lock().await.delivery {
+            delivery.remove_deleted().await;
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     subscriptions: BTreeMap<String, (Id, Subscription)>,

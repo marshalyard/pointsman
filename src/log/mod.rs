@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::config::{Durability, Storage};
 use crate::metrics::Metrics;
-use crate::tenant::{Accounts, Held, Limit, Limits, DEFAULT};
+use crate::tenant::{file_name, parts, Accounts, Held, Limit, Limits, DEFAULT};
 use telegraph::trace::Tracer;
 
 pub use segment::Reader;
@@ -327,6 +327,17 @@ impl Log {
         cursors::save(&self.cursor_dir, destination, offset)?;
         cursors.insert(destination.to_string(), offset);
         Ok(())
+    }
+
+    /// Removes the cursors of the destinations of the tenants that `gone` says are no more.
+    pub fn remove_cursors(&self, gone: impl Fn(&str) -> bool) -> io::Result<()> {
+        let mut cursors = self.cursors();
+        let theirs = cursors.keys().filter(|name| gone(parts(name).0));
+        for name in theirs.cloned().collect::<Vec<_>>() {
+            fs::remove_file(self.cursor_dir.join(file_name(&name)))?;
+            cursors.remove(&name);
+        }
+        sync_dir(&self.cursor_dir)
     }
 
     /// Deletes segments that hold only records before `keep_from`.
