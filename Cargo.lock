@@ -1885,7 +1885,7 @@ dependencies = [
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.21.0#18eeb7d7553a347437506462602a7584318e4a74"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.21.1#c3abf1d75be3283075ef127afcb848fe9e7de6a2"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2190,7 +2190,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
