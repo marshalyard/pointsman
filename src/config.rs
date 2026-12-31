@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use telegraph::config::Logbook;
 use telegraph::config::SignalboxFile;
-use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
+use telegraph::config::{
+    address, duration, parse, size, Check, LogbookFile, StationmasterFile, TracingFile,
+};
 pub use telegraph::config::{Errors, Signalbox, Tracing};
 use telegraph::guard;
 use telegraph::identity::Name;
@@ -27,6 +30,8 @@ pub struct Config {
     pub stationmaster: Option<guard::Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+    /// Where pointsman's own lines go, besides standard error.
+    pub logbook: Option<Logbook>,
     /// Who says where events go. With it, the file has no destinations, routes or tenants.
     pub signalbox: Option<Signalbox>,
     /// What applies to a subscription that does not say otherwise.
@@ -147,6 +152,7 @@ struct File {
     signalbox: Option<SignalboxFile>,
     #[serde(default)]
     tracing: TracingFile,
+    logbook: Option<LogbookFile>,
     destinations: Option<BTreeMap<String, DestinationFile>>,
     routes: Option<Vec<RouteFile>>,
     /// Those of the default tenant.
@@ -258,6 +264,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let connected = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
+    let logbook = file.logbook.and_then(|raw| check.logbook(raw));
     let told = file.signalbox.is_some();
     let signalbox = check.signalbox(file.signalbox, connected);
     if told && (file.destinations.is_some() || file.routes.is_some() || !file.tenants.is_empty()) {
@@ -363,6 +370,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         tenants,
         stationmaster,
         tracing,
+        logbook,
         signalbox,
         defaults: Defaults {
             settings: defaults,

@@ -194,6 +194,18 @@ the destination. It never slows ingest or delivery: if the collector is down or 
 dropped and counted in `pointsman_spans_total`. Changing `tracing` needs a restart. Log lines about
 one event end with `trace_id=…`. The design is in [docs/design.md](docs/design.md#tracing).
 
+## Logs
+
+With `logbook:` set, what pointsman says on standard error goes to [logbook](https://github.com/marshalyard/logbook)
+too. A line about a delivery is about its destination, `pointsman:<tenant>:destination/<name>`, so those whom a policy
+lets can read it there.
+
+```yaml
+logbook: { url: http://logbook:8030 }
+```
+
+With stationmaster, pointsman signs the lines as itself. A change of `logbook` needs a restart.
+
 ## Later, only if asked for
 
 Message brokers as destinations, a PostgreSQL outbox as a source, and ordering by key. Until

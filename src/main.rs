@@ -9,8 +9,10 @@ use telegraph::connection::{Follower, Health, Times};
 use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::live::Live;
+use telegraph::log::Shipper;
 use telegraph::process::{self, Reload};
 use telegraph::trace::Tracer;
+use telegraph::{info, warn};
 use tokio::sync::{mpsc, oneshot};
 
 use pointsman::config::Config;
@@ -137,6 +139,15 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             None => None,
         };
         let own = guard.as_ref().map(|guard| guard.identity().clone());
+        let shipper = match &config.get().logbook {
+            Some(logbook) => {
+                let shipper = Shipper::start(&logbook.url, "pointsman", own.clone())
+                    .map_err(|error| format!("logbook: {error}"))?;
+                telegraph::log::send_to(shipper.clone());
+                Some(shipper)
+            }
+            None => None,
+        };
         // Bound first, so that nothing is delivered if the address is taken.
         let mut server = Server::bind(config.clone(), log.clone(), guard)
             .await
@@ -170,24 +181,24 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             log.metrics().add(metrics::RELOADS, &labels, 0);
         }
         let address = server.local_addr().map_err(|error| error.to_string())?;
-        eprintln!("listening on {address}");
+        info!("listening on {address}");
         if let Some(own) = &own {
-            eprintln!("{} has the public key {}", own.name, own.key.public());
+            info!("{} has the public key {}", own.name, own.key.public());
             if config.get().server.bearer_token.is_some() {
-                eprintln!("warning: the single token still lets anyone in who has it");
+                warn!("the single token still lets anyone in who has it");
             }
         }
         if let Some(limit) = limit {
             if room.connections < MAX_CONNECTIONS {
-                eprintln!(
-                    "warning: the limit on open files is {limit}, so at most {} connections are \
+                warn!(
+                    "the limit on open files is {limit}, so at most {} connections are \
                      served at once; raise it to serve more",
                     room.connections
                 );
             }
         }
         if let Some(tracing) = &config.get().tracing {
-            eprintln!(
+            info!(
                 "tracing to {}, recording {}% of new traces",
                 tracing.endpoint,
                 tracing.sample * 100.0
@@ -223,7 +234,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 let shared = state.clone();
                 let start = tokio::spawn(async move {
                     if status.borrow().revision.is_none() {
-                        eprintln!("waiting for signalbox to say where events go");
+                        info!("waiting for signalbox to say where events go");
                     }
                     // It is known once a list has arrived, now or before.
                     if status.wait_for(|now| now.revision.is_some()).await.is_err() {
@@ -253,7 +264,7 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
             () = end.asked() => {}
         }
 
-        eprintln!("stopping");
+        info!("stopping");
         let _ = stop_server.send(());
         if let Some((state, follow, start, removal)) = following {
             // With the lock, neither is in the middle of a change.
@@ -270,8 +281,13 @@ fn serve(path: &str, drop_removed: bool) -> Result<(), String> {
                 }
             };
             let _ = tokio::join!(server, shutdown);
-            // After the last spans have ended.
-            log.tracer().flush().await;
+            // After the last spans have ended and the last lines were written.
+            let lines = async {
+                if let Some(shipper) = &shipper {
+                    shipper.flush().await;
+                }
+            };
+            tokio::join!(log.tracer().flush(), lines);
         };
         end.finish(finish, "unfinished deliveries will be sent again")
             .await;
@@ -320,7 +336,7 @@ async fn reload_when_asked(
             if let Ok(text) = text {
                 applied = text;
             }
-            eprintln!("reload refused: with signalbox, a change of the config needs a restart");
+            warn!("reload refused: with signalbox, a change of the config needs a restart");
             continue;
         };
         let outcome = match text {
@@ -344,8 +360,8 @@ async fn reload_when_asked(
         };
         log.metrics().add(metrics::RELOADS, result, 1);
         match outcome {
-            Ok(()) => eprintln!("reloaded the config"),
-            Err(problem) => eprintln!("reload refused, keeping the old config:\n{problem}"),
+            Ok(()) => info!("reloaded the config"),
+            Err(problem) => warn!("reload refused, keeping the old config:\n{problem}"),
         }
     }
 }

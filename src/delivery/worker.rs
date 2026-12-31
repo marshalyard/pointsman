@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use telegraph::live::Live;
 use telegraph::trace::{self, Context, Kind};
+use telegraph::{info, warn};
 use tokio::sync::watch;
 use tokio::task::{spawn_blocking, JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
@@ -187,6 +188,12 @@ impl Worker {
             std::process::exit(1);
         }
         self.counted.bytes
+    }
+
+    /// The full name of the destination, as lines about it have it.
+    fn about(&self) -> String {
+        let (tenant, name) = parts(&self.name);
+        format!("pointsman:{tenant}:destination/{name}")
     }
 
     fn counted_attempt(&self, result: &str) {
@@ -401,11 +408,12 @@ impl Worker {
                 Outcome::Failed { .. } => "failed",
                 Outcome::Rejected { .. } => "rejected",
             });
+            let about = self.about();
             let store = self.store.as_mut().expect("not being written");
             let (reason, retry_after) = match outcome {
                 Outcome::Delivered(_) => {
                     if self.failing {
-                        eprintln!("`{}` is accepting events again", self.name);
+                        info!(about: &about, "`{}` is accepting events again", self.name);
                         self.failing = false;
                     }
                     if let Source::Journal(id) = source {
@@ -422,8 +430,9 @@ impl Worker {
             };
             if !self.failing {
                 let trace = trace_of(&record);
-                eprintln!(
-                    "warning: delivery to `{}` is failing: {reason}{trace}",
+                warn!(
+                    about: &about,
+                    "delivery to `{}` is failing: {reason}{trace}",
                     self.name
                 );
                 self.failing = true;
@@ -456,8 +465,9 @@ impl Worker {
                         } else {
                             String::new()
                         };
-                        eprintln!(
-                            "warning: event `{id}` for `{}` {outcome} after {number} attempts: {reason}{more}{}",
+                        warn!(
+                            about: &about,
+                            "event `{id}` for `{}` {outcome} after {number} attempts: {reason}{more}{}",
                             self.name,
                             trace_text(&event)
                         );
@@ -487,8 +497,9 @@ impl Worker {
         .map_err(task)?;
         let discarded = written?;
         if discarded > 0 {
-            eprintln!(
-                "warning: discarded the {discarded} oldest dead letters of `{}`",
+            warn!(
+                about: &self.about(),
+                "discarded the {discarded} oldest dead letters of `{}`",
                 self.name
             );
             self.log

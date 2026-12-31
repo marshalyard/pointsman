@@ -25,6 +25,8 @@ defaults:                    # per destination, overridable
 #   endpoint: http://collector:4318/v1/traces
 #   sample: 0.1             # the share of new traces recorded; a caller's choice is kept
 #   headers: { Authorization: "Bearer ${OTEL_TOKEN}" }
+# Where pointsman's own lines go, besides standard error.
+# logbook: { url: http://logbook:8030 }
 destinations:
   billing: { url: "http://billing:8000/events" }
   audit:

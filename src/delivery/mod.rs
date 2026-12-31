@@ -20,6 +20,7 @@ use telegraph::client;
 use telegraph::deletion::Deletions;
 use telegraph::identity::Identity;
 use telegraph::live::Live;
+use telegraph::{error, warn};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -166,7 +167,7 @@ impl Delivery {
             match self.remove_tenant(&tenant).await {
                 Ok(()) => self.deletions.done(&tenant),
                 Err(problem) => {
-                    eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                    error!("cannot remove tenant {tenant}: {problem}");
                     self.deletions.failed(&tenant, &problem.to_string());
                 }
             }
@@ -307,6 +308,7 @@ fn needing_restart(old: &Config, new: &Config) -> Vec<String> {
         ),
         ("stationmaster", old.stationmaster != new.stationmaster),
         ("tracing", old.tracing != new.tracing),
+        ("logbook", old.logbook != new.logbook),
     ];
     changed
         .into_iter()
@@ -350,7 +352,7 @@ async fn prune(config: Arc<Live<Config>>, log: Arc<Log>) {
         let (pruning, keep) = (log.clone(), release(&current, &log));
         let pruned = tokio::task::spawn_blocking(move || pruning.prune(keep)).await;
         if let Ok(Err(problem)) = pruned {
-            eprintln!("warning: cannot delete old segments: {problem}");
+            warn!("cannot delete old segments: {problem}");
         }
     }
 }
