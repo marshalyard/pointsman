@@ -1885,7 +1885,7 @@ dependencies = [
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.21.1#c3abf1d75be3283075ef127afcb848fe9e7de6a2"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.24.0#18138581e463a56417c737c946f8f9284c61af89"
 dependencies = [
  "bytes",
  "cedar-policy",

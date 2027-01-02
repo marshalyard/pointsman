@@ -98,7 +98,8 @@ With it, [stationmaster](https://github.com/marshalyard/stationmaster) decides a
 3. Register that key with `stationmaster apply`, as a
    [`Component`](https://github.com/marshalyard/stationmaster#connecting-a-component).
 4. Give senders a policy that allows `pointsman:SendEvent` on `pointsman:default:events`. It can have
-   the conditions `event.type` and `event.source`.
+   the conditions `event.type` and `event.source`. A route of
+   [gatehouse](https://github.com/marshalyard/gatehouse#answered-later) needs none for the events of its own tenant.
 
 A sender signs a token with its own key and sends it as `Marshalyard-Token`, or as
 `Authorization: Bearer`. It is not stored or passed on. The answer is `401` if the token is missing or not

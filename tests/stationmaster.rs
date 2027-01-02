@@ -7,6 +7,7 @@ use std::process::Command;
 use serde_json::json;
 use telegraph::guard::component;
 use telegraph::identity::{Signer, Signers, SHORT};
+use telegraph::testing::signs;
 use tempfile::TempDir;
 
 use common::eventually;
@@ -64,6 +65,30 @@ fn only_those_whom_a_policy_lets_may_send() {
     pointsman.metric("pointsman_stationmaster_connected 1\n");
     pointsman.says("may not pointsman:SendEvent on pointsman:default:events: ");
     pointsman.says("stationmaster::component/pointsman has the public key");
+}
+
+/// gatehouse hands over requests that are answered later.
+#[test]
+fn a_route_of_gatehouse_sends_without_a_policy_to_its_own_tenant_only() {
+    let mut station = Station::new("", "");
+    let gatehouse = component("gatehouse").unwrap();
+    let signer = station.stationmaster.identity(gatehouse.as_str());
+    let entry = signs(&signer, &[("gatehouse", "route")]);
+    station.stationmaster.set(gatehouse.as_str(), &entry);
+    station.settled();
+    let pointsman = &station.pointsman;
+    let post = |who: &str| pointsman.post(&format!("{}{ORDER}", token(&signer, who, "pointsman")));
+    assert_eq!(post("gatehouse:default:route/hook"), 202);
+    for (who, status) in [
+        ("gatehouse:shop:route/hook", 403),
+        ("gatehouse::route/hook", 403),
+        // gatehouse may not speak for these, or has no policy for itself.
+        ("pointsman:default:destination/hook", 401),
+        ("stationmaster:default:account/ci", 401),
+        (gatehouse.as_str(), 403),
+    ] {
+        assert_eq!(post(who), status, "{who}");
+    }
 }
 
 #[test]
